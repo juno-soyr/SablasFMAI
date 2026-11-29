@@ -31,7 +31,7 @@ def cpu_state_dict(model):
 
 
 def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=5,
-         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, prior_weight=0.5):
+         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, prior_weight=0.5, eps_deriv=0.1):
     env = Debris(seed=seed)
     n_state, k, m, n_pos = env.n_state, env.k_obstacle, env.m_control, env.n_pos
     torch.manual_seed(seed); np.random.seed(seed)
@@ -112,7 +112,7 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=
             ready = dataset.ready()
         if np.mod(i, config.POLICY_UPDATE_INTERVAL) == 0 and i > 0 and ready:
             # upstream's eps_action = 0.2 caps the residual at ~0.01 m/s^2 here, far too little to dodge
-            ret = trainer.train_cbf_and_controller(eps_action=eps_action)
+            ret = trainer.train_cbf_and_controller(eps_action=eps_action, eps_deriv=eps_deriv)
             loss_np, acc_np = ret[0], ret[1]
             deriv_scale_str = ' deriv_scale: {:.2f},'.format(ret[2]) if len(ret) > 2 else ''
             print('step: {}, train h and u, loss: {:.3f},{} safety rate: {:.3f}, '
@@ -150,6 +150,10 @@ if __name__ == '__main__':
                     help='training updates before derivative losses reach full weight')
     ap.add_argument('--prior-weight', type=float, default=0.5,
                     help='weight on distance prior (eps*tanh(alpha*(d-dang_dist))); 0 = off')
+    ap.add_argument('--eps-deriv', type=float, default=0.1,
+                    help='minimum derivative condition margin; 0.03 = original, 0.1 = tight '
+                         '(creates violations when barrier decreases even slightly, giving the '
+                         'controller a signal when debris approaches)')
     a = ap.parse_args()
     main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
-         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.prior_weight)
+         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.prior_weight, a.eps_deriv)
