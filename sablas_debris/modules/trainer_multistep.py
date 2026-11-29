@@ -91,11 +91,13 @@ class MultiStepTrainer(Trainer):
       deriv_warmup     int    Updates before derivative losses reach full weight.
     """
 
-    def __init__(self, *args, a_max=0.0, dang_deriv_weight=0.0, deriv_warmup=20, **kwargs):
+    def __init__(self, *args, a_max=0.0, dang_deriv_weight=0.0, deriv_warmup=20,
+                 prior_weight=0.5, **kwargs):
         super().__init__(*args, **kwargs)
         self.a_max = a_max
         self.dang_deriv_weight = dang_deriv_weight
         self.deriv_warmup = deriv_warmup
+        self.prior_weight = prior_weight
         self._update_count = 0
 
     def dodge_mask(self, state, obstacle):
@@ -161,8 +163,22 @@ class MultiStepTrainer(Trainer):
                        * torch.sum(relu(eps_deriv - deriv_cond) * dang_mask * dm) / (1e-5 + num_dang_d))
         loss_d_mid = deriv_ramp * torch.sum(relu(eps_deriv - deriv_cond) * mid_mask * dm) / (1e-5 + num_mid_d)
         loss_action = torch.mean(relu(torch.abs(u - u_nominal) - eps_action))
+
+        # Distance prior: h should be eps*tanh(alpha*(d - dang_dist)), i.e. zero at the
+        # keep-out boundary, +eps deep in the safe zone, -eps deep in the keep-out zone.
+        # This breaks the flat h = eps_deriv local minimum by giving the barrier an
+        # explicit distance-based target, active from the first training update.
+        if self.prior_weight > 0:
+            n_pos = self.n_pos
+            dist_p = torch.norm(s_now[:, None, :n_pos] - o_now[:, :, :n_pos], dim=-1)
+            alpha = 2.0 / (self.safe_dist - self.dang_dist)
+            h_target = eps * torch.tanh(alpha * (dist_p - self.dang_dist))
+            loss_prior = self.prior_weight * torch.mean((h - h_target.detach()) ** 2)
+        else:
+            loss_prior = torch.zeros(1, device=h.device)
+
         loss = (loss_h_safe + loss_h_dang + loss_d_safe + loss_d_dang + loss_d_mid
-                + loss_action * self.action_loss_weight)
+                + loss_action * self.action_loss_weight + loss_prior)
 
         with torch.no_grad():
             acc = torch.stack([

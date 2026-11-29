@@ -31,7 +31,7 @@ def cpu_state_dict(model):
 
 
 def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=5,
-         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20):
+         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, prior_weight=0.5):
     env = Debris(seed=seed)
     n_state, k, m, n_pos = env.n_state, env.k_obstacle, env.m_control, env.n_pos
     torch.manual_seed(seed); np.random.seed(seed)
@@ -66,7 +66,8 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=
         a_max_scaled = a_max * TIME_UNIT / VEL_SCALE
         trainer = MultiStepTrainer(nn_controller, cbf, dataset, env.nominal_dynamics_torch,
                                    a_max=a_max_scaled, dang_deriv_weight=dang_deriv_weight,
-                                   deriv_warmup=deriv_warmup, **trainer_args)
+                                   deriv_warmup=deriv_warmup, prior_weight=prior_weight,
+                                   **trainer_args)
     win = {key: [] for key in ('state', 'obstacle', 'u_nominal', 'state_error')}   # last `horizon` steps
 
     state, obstacle, goal = env.reset()
@@ -147,6 +148,8 @@ if __name__ == '__main__':
                     help='weight on derivative loss inside the keep-out zone (0 = drop it, 1 = upstream)')
     ap.add_argument('--deriv-warmup', type=int, default=20,
                     help='training updates before derivative losses reach full weight')
+    ap.add_argument('--prior-weight', type=float, default=0.5,
+                    help='weight on distance prior (eps*tanh(alpha*(d-dang_dist))); 0 = off')
     a = ap.parse_args()
     main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
-         a.a_max, a.dang_deriv_weight, a.deriv_warmup)
+         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.prior_weight)
