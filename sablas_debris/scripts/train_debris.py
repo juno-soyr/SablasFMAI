@@ -1,7 +1,10 @@
 """Train SABLAS (repo code, moving-obstacle patch) on the debris-avoidance environment.
 Same loop as scripts/train_drone.py, with obstacle_next stored and used.
 
-    python scripts/train_debris.py [--steps 1000000] [--seed 0]
+    python scripts/train_debris.py [--steps 1000000] [--horizon 5] [--seed 0]
+
+--horizon 1 runs the repo's one-step Trainer unchanged; --horizon K > 1 uses the chained K-step
+loss of modules/trainer_multistep.py.
 """
 import os
 import sys
@@ -15,6 +18,7 @@ from modules import config
 from modules import utils
 from modules.dataset import Dataset
 from modules.trainer import Trainer
+from modules.trainer_multistep import WindowDataset, MultiStepTrainer
 from modules.network import CBF, NNController
 from envs import cw_env as E
 
@@ -26,7 +30,7 @@ def cpu_state_dict(model):
     return {k_: v.detach().cpu() for k_, v in model.state_dict().items()}
 
 
-def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1):
+def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=5):
     env = Debris(seed=seed)
     n_state, k, m, n_pos = env.n_state, env.k_obstacle, env.m_control, env.n_pos
     torch.manual_seed(seed); np.random.seed(seed)
@@ -35,7 +39,8 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1):
     if use_cuda and not torch.cuda.is_available():
         sys.exit('--device cuda requested but torch cannot see a CUDA GPU (install a CUDA build of PyTorch)')
     gpu_id = 0 if use_cuda else -1
-    print('training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu', flush=True)
+    print('training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu',
+          '| horizon', horizon, '| eps_action', eps_action, '| explore', explore_noise, flush=True)
 
     nn_controller = NNController(n_state=n_state, k_obstacle=k, m_control=m)
     cbf = CBF(n_state=n_state, k_obstacle=k, m_control=m)
@@ -45,11 +50,19 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1):
     # keep a CPU copy of the controller and refresh it after every network update
     actor = NNController(n_state=n_state, k_obstacle=k, m_control=m)
     actor.load_state_dict(cpu_state_dict(nn_controller))
-    dataset = Dataset(n_state=n_state, k_obstacle=k, m_control=m, n_pos=n_pos,
-                      safe_dist=env.safe_dist, dang_dist=env.dang_dist)
-    trainer = Trainer(nn_controller, cbf, dataset, env.nominal_dynamics_torch, n_pos=n_pos,
-                      dt=env.dt, safe_dist=env.safe_dist, dang_dist=env.dang_dist, action_loss_weight=0.1,
-                      gpu_id=gpu_id)
+
+    common = dict(n_state=n_state, k_obstacle=k, m_control=m, n_pos=n_pos,
+                  safe_dist=env.safe_dist, dang_dist=env.dang_dist)
+    trainer_args = dict(n_pos=n_pos, dt=env.dt, safe_dist=env.safe_dist, dang_dist=env.dang_dist,
+                        action_loss_weight=0.1, gpu_id=gpu_id)
+    if horizon == 1:
+        dataset = Dataset(**common)
+        trainer = Trainer(nn_controller, cbf, dataset, env.nominal_dynamics_torch, **trainer_args)
+    else:
+        dataset = WindowDataset(**common)
+        trainer = MultiStepTrainer(nn_controller, cbf, dataset, env.nominal_dynamics_torch, **trainer_args)
+    win = {key: [] for key in ('state', 'obstacle', 'u_nominal', 'state_error')}   # last `horizon` steps
+
     state, obstacle, goal = env.reset()
     state_error = np.zeros((n_state,), dtype=np.float32)
 
@@ -68,7 +81,15 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1):
         state_next, state_nominal_next, obstacle_next, goal_next, done = env.step(u)
 
         # obstacle_next: the debris moves, so the barrier at the next step needs its new position
-        dataset.add_data(state, obstacle, u_nominal, state_next, state_error, obstacle_next)
+        if horizon == 1:
+            dataset.add_data(state, obstacle, u_nominal, state_next, state_error, obstacle_next)
+        else:
+            for key, v in zip(win, (state, obstacle, u_nominal, state_error)):
+                win[key] = (win[key] + [v])[-horizon:]
+            if len(win['state']) == horizon:                    # windows never cross an episode reset
+                dataset.add_window(np.stack(win['state'] + [state_next]),
+                                   np.stack(win['obstacle'] + [obstacle_next]),
+                                   np.stack(win['u_nominal']), np.stack(win['state_error']))
 
         is_safe = int(utils.is_safe(state, obstacle, n_pos=n_pos, dang_dist=env.dang_dist))
         safety_rate = safety_rate * (1 - 1e-4) + is_safe * 1e-4
@@ -78,8 +99,11 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1):
 
         state, obstacle, goal = state_next, obstacle_next, goal_next
 
-        buffers = (dataset.buffer_safe, dataset.buffer_dang, dataset.buffer_mid)
-        if np.mod(i, config.POLICY_UPDATE_INTERVAL) == 0 and i > 0 and all(len(b) > 0 for b in buffers):
+        if horizon == 1:
+            ready = all(len(b) > 0 for b in (dataset.buffer_safe, dataset.buffer_dang, dataset.buffer_mid))
+        else:
+            ready = dataset.ready()
+        if np.mod(i, config.POLICY_UPDATE_INTERVAL) == 0 and i > 0 and ready:
             # upstream's eps_action = 0.2 caps the residual at ~0.01 m/s^2 here, far too little to dodge
             loss_np, acc_np = trainer.train_cbf_and_controller(eps_action=eps_action)
             print('step: {}, train h and u, loss: {:.3f}, safety rate: {:.3f}, '
@@ -93,6 +117,7 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1):
             collision_rate = collided if np.isnan(collision_rate) else collision_rate * 0.98 + collided * 0.02
             state, obstacle, goal = env.reset()
             state_error = np.zeros((n_state,), dtype=np.float32)
+            win = {key: [] for key in win}
 
 
 if __name__ == '__main__':
@@ -101,9 +126,11 @@ if __name__ == '__main__':
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto', choices=['auto', 'cpu', 'cuda'],
                     help='network updates on the GPU if available (auto), or force cpu / cuda')
+    ap.add_argument('--horizon', type=int, default=5,
+                    help='transitions per training window; 1 = the repo\'s one-step loss')
     ap.add_argument('--eps-action', type=float, default=1.0,
                     help='free residual size in units of u_max (upstream drone: 0.2; 1.0 = full thrust)')
     ap.add_argument('--explore-noise', type=float, default=0.1,
                     help='std of noise added to the command while collecting data (0 = upstream)')
     a = ap.parse_args()
-    main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise)
+    main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon)

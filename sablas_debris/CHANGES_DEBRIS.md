@@ -33,3 +33,12 @@ Base: upstream commit 2ba1c5c (2021-09-17). Everything not listed here is unchan
   (~0.01 m/s^2, too little to dodge) and the barrier settles at its floor h = eps_deriv = 0.03 inside the
   keep-out zone (loss 0.132, collision rate 1.0). `train_debris.py` therefore exposes `--eps-action` (default 1.0)
   and `--explore-noise` (default 0.1); use `scripts/diagnose_debris.py` to inspect a run.
+
+## Multi-step loss (new, `modules/trainer_multistep.py`; `modules/trainer.py` stays as above)
+- `WindowDataset` stores windows of K consecutive real transitions; `MultiStepTrainer` chains the SABLAS
+  construction over them (value = real state, gradient = nominal model through all earlier commands) and
+  applies the barrier condition at every step with the real next obstacles. The command is saturated
+  (|u| <= 1) inside the nominal model, so there is no gradient through a saturated thruster.
+- `train_debris.py --horizon K` (default 5); `--horizon 1` runs the repo's one-step Trainer unchanged.
+- `scripts/test_multistep.py` (needs torch) checks the chained values, d p[t+2]/d u[t] = dt^2 B,
+  the zero gradient under saturation, and that the controller receives a gradient.
