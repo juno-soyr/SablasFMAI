@@ -226,10 +226,10 @@ def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth'
             u_nom = env.nominal_controller(state, goal)
             with torch.no_grad():
                 u = ctrl(
-                    torch.from_numpy(state.reshape(1, n)),
-                    torch.from_numpy(obstacle.reshape(1, k, n)),
-                    torch.from_numpy(u_nom.reshape(1, m)),
-                    torch.from_numpy(state_error.reshape(1, n)),
+                    torch.from_numpy(state.reshape(1, n).astype(np.float32)),
+                    torch.from_numpy(obstacle.reshape(1, k, n).astype(np.float32)),
+                    torch.from_numpy(u_nom.reshape(1, m).astype(np.float32)),
+                    torch.from_numpy(state_error.reshape(1, n).astype(np.float32)),
                 ).numpy().squeeze()
             state_next, state_nominal_next, obstacle, goal, done = env.step(u)
             state_error = (state_next - state_nominal_next) / env.dt
