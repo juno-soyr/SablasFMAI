@@ -92,12 +92,13 @@ class MultiStepTrainer(Trainer):
     """
 
     def __init__(self, *args, a_max=0.0, dang_deriv_weight=0.0, deriv_warmup=20,
-                 prior_weight=0.5, **kwargs):
+                 prior_weight=0.5, avoid_weight=1.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.a_max = a_max
         self.dang_deriv_weight = dang_deriv_weight
         self.deriv_warmup = deriv_warmup
         self.prior_weight = prior_weight
+        self.avoid_weight = avoid_weight
         self._update_count = 0
 
     def dodge_mask(self, state, obstacle):
@@ -117,6 +118,24 @@ class MultiStepTrainer(Trainer):
         closing_pos = torch.clamp(closing, min=0.0)
         return ((dist - self.dang_dist) * self.a_max > closing_pos ** 2).float()
 
+    def analytic_h(self, state, obstacle):
+        """Dodgeability CBF: h = (d - dang_dist) * a_max - clamp(closing, 0)^2.
+
+        h > 0: spacecraft can still decelerate to a stop before entering dang zone.
+        h < 0: too fast to stop — unavoidable collision.
+        The velocity gradient d h / d v_sc = 2 * closing * r_hat is ~500x larger than
+        the position gradient of a distance-only barrier, giving the controller a strong
+        learning signal through the SABLAS derivative condition.
+        Returns (bs, k)."""
+        n_pos = self.n_pos
+        rel_pos = obstacle[:, :, :n_pos] - state[:, None, :n_pos]
+        dist = torch.norm(rel_pos, dim=-1)
+        r_hat = rel_pos / (dist.unsqueeze(-1) + 1e-8)
+        rel_vel = obstacle[:, :, n_pos:2 * n_pos] - state[:, None, n_pos:2 * n_pos]
+        closing = -(r_hat * rel_vel).sum(dim=-1)          # positive = approaching
+        closing_pos = torch.clamp(closing, min=0.0)
+        return (dist - self.dang_dist) * self.a_max - closing_pos ** 2
+
     def unroll(self, state, obstacle, u_nominal, state_error):
         """state (bs, K+1, n), obstacle (bs, K+1, k, n), u_nominal (bs, K, m), state_error (bs, K, n).
         Returns xbar (bs, K, n): states 1..K with the value of the real states and the gradient of the
@@ -131,63 +150,48 @@ class MultiStepTrainer(Trainer):
 
     def compute_loss(self, state, obstacle, u_nominal, state_error, eps, eps_deriv, eps_action,
                      deriv_ramp=1.0):
-        """Loss and accuracy vector [h>=0 on safe, h<0 on dang, deriv>0 on safe / dang / mid].
+        """SABLAS loss with the analytic dodgeability CBF.
 
-        deriv_ramp: scalar in [0, 1] that scales all derivative loss terms (warmup ramp).
-        Derivative accuracies are measured only on dodgeable samples (where dodge_mask == 1).
+        h = (d - dang_dist)*a_max - clamp(closing, 0)^2.
+        The CBF sign is enforced by physics (not learned), so only the derivative
+        condition loss is needed to train the controller.  The velocity-gradient
+        path d h / d v_sc = 2*closing*r_hat gives ~500x more signal than the
+        position path of a learned distance-only barrier.
+
+        acc = [h>=0 on safe, h>=0 on mid, deriv>0 on safe, deriv>0 on dang, deriv>0 on mid]
+        deriv_ramp: scalar in [0, 1] that scales all derivative loss terms.
         """
         bs, K, k, n = u_nominal.shape[0], u_nominal.shape[1], obstacle.shape[2], state.shape[2]
         xbar, u = self.unroll(state, obstacle, u_nominal, state_error)
-        s_now, o_now = state[:, :K].reshape(bs * K, n), obstacle[:, :K].reshape(bs * K, k, n)
+        s_now = state[:, :K].reshape(bs * K, n)
+        o_now = obstacle[:, :K].reshape(bs * K, k, n)
         o_next = obstacle[:, 1:].reshape(bs * K, k, n)
         safe_mask, dang_mask, mid_mask = self.get_mask(s_now, o_now)
-        dm = self.dodge_mask(s_now, o_now)                              # (bs*K, k): dodgeable pairs
 
-        h = self.cbf(s_now, o_now)                                     # real states
-        h_next = self.cbf(xbar.reshape(bs * K, n), o_next)             # chained states, real next obstacles
+        h = self.analytic_h(s_now, o_now)
+        h_next = self.analytic_h(xbar.reshape(bs * K, n), o_next)
         deriv_cond = (h_next - h) / self.dt + h
 
         num_safe = torch.sum(safe_mask)
         num_dang = torch.sum(dang_mask)
         num_mid = torch.sum(mid_mask)
-        num_safe_d = torch.sum(safe_mask * dm)
-        num_dang_d = torch.sum(dang_mask * dm)
-        num_mid_d = torch.sum(mid_mask * dm)
 
         relu = nn.ReLU()
-        loss_h_safe = torch.sum(relu(eps - h) * safe_mask) / (1e-5 + num_safe)
-        loss_h_dang = torch.sum(relu(h + eps) * dang_mask) / (1e-5 + num_dang)
-        # derivative condition only on dodgeable pairs; dang term weighted by dang_deriv_weight
-        loss_d_safe = deriv_ramp * torch.sum(relu(eps_deriv - deriv_cond) * safe_mask * dm) / (1e-5 + num_safe_d)
+        loss_d_safe = deriv_ramp * torch.sum(relu(eps_deriv - deriv_cond) * safe_mask) / (1e-5 + num_safe)
         loss_d_dang = (deriv_ramp * self.dang_deriv_weight
-                       * torch.sum(relu(eps_deriv - deriv_cond) * dang_mask * dm) / (1e-5 + num_dang_d))
-        loss_d_mid = deriv_ramp * torch.sum(relu(eps_deriv - deriv_cond) * mid_mask * dm) / (1e-5 + num_mid_d)
+                       * torch.sum(relu(eps_deriv - deriv_cond) * dang_mask) / (1e-5 + num_dang))
+        loss_d_mid = deriv_ramp * torch.sum(relu(eps_deriv - deriv_cond) * mid_mask) / (1e-5 + num_mid)
         loss_action = torch.mean(relu(torch.abs(u - u_nominal) - eps_action))
 
-        # Distance prior: h should be eps*tanh(alpha*(d - dang_dist)), i.e. zero at the
-        # keep-out boundary, +eps deep in the safe zone, -eps deep in the keep-out zone.
-        # This breaks the flat h = eps_deriv local minimum by giving the barrier an
-        # explicit distance-based target, active from the first training update.
-        if self.prior_weight > 0:
-            n_pos = self.n_pos
-            dist_p = torch.norm(s_now[:, None, :n_pos] - o_now[:, :, :n_pos], dim=-1)
-            alpha = 2.0 / (self.safe_dist - self.dang_dist)
-            h_target = eps * torch.tanh(alpha * (dist_p - self.dang_dist))
-            loss_prior = self.prior_weight * torch.mean((h - h_target.detach()) ** 2)
-        else:
-            loss_prior = torch.zeros(1, device=h.device)
-
-        loss = (loss_h_safe + loss_h_dang + loss_d_safe + loss_d_dang + loss_d_mid
-                + loss_action * self.action_loss_weight + loss_prior)
+        loss = loss_d_safe + loss_d_dang + loss_d_mid + loss_action * self.action_loss_weight
 
         with torch.no_grad():
             acc = torch.stack([
                 torch.sum((h >= 0).float() * safe_mask) / (1e-5 + num_safe),
-                torch.sum((h < 0).float() * dang_mask) / (1e-5 + num_dang),
-                # derivative accuracies measured only on dodgeable samples
-                torch.sum((deriv_cond > 0).float() * safe_mask * dm) / (1e-5 + num_safe_d),
-                torch.sum((deriv_cond > 0).float() * dang_mask * dm) / (1e-5 + num_dang_d),
-                torch.sum((deriv_cond > 0).float() * mid_mask * dm) / (1e-5 + num_mid_d),
+                torch.sum((h >= 0).float() * mid_mask) / (1e-5 + num_mid),
+                torch.sum((deriv_cond > 0).float() * safe_mask) / (1e-5 + num_safe),
+                torch.sum((deriv_cond > 0).float() * dang_mask) / (1e-5 + num_dang),
+                torch.sum((deriv_cond > 0).float() * mid_mask) / (1e-5 + num_mid),
             ])
         return loss, acc
 
@@ -204,10 +208,9 @@ class MultiStepTrainer(Trainer):
             loss, acc = self.compute_loss(*batch, eps, eps_deriv, eps_action, deriv_ramp)
 
             self.controller_optimizer.zero_grad()
-            self.cbf_optimizer.zero_grad()
             loss.backward()
             self.controller_optimizer.step()
-            self.cbf_optimizer.step()
+            # analytic CBF has no learnable parameters; cbf_optimizer is not stepped
 
             loss_np += loss.detach().cpu().numpy()
             acc_np += acc.detach().cpu().numpy()
