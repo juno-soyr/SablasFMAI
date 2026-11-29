@@ -29,77 +29,95 @@ from modules.network import CBF, NNController
 # ------------------------------------------------------------------ plotting
 
 def _plot_orbit(states, obs_hist, u_hist, dang_km, safe_km, out_path):
-    """Trajectory plot for the orbit environment.
+    """Trajectory plot for the orbit environment — three panels.
 
-    Left panel  — x-y (radial / along-track) plane:
-        • dashed black ellipse  : nominal CW orbit (zero thrust)
-        • solid blue line       : SABLAS controller trajectory
-        • red ×                 : obstacle centres (static)
-        • red circle            : dang keep-out zone (radius = dang_km)
-        • orange dashed circle  : safe zone boundary (radius = safe_km)
-    Right panel — minimum separation to nearest obstacle vs time step.
+    Panel 1 (top-left)  — min-sep heat-map view:
+        SABLAS path coloured green→red by proximity, with filled danger zones
+        (shaded red discs) and safe-zone outlines around each obstacle.
+    Panel 2 (top-right) — nominal vs actual comparison:
+        Dashed nominal CW ellipse vs solid SABLAS path on the same axes,
+        making deviations due to avoidance manoeuvres clearly visible.
+    Panel 3 (bottom)    — min separation and thrust vs time step.
     """
     import matplotlib.pyplot as plt
     import matplotlib.patches as mpatches
 
-    pos = states[:, :3]                        # (T+1, 3) km scaled
-    obs0 = obs_hist[0, :, :3]                  # (k, 3)  — static, t=0 is enough
+    pos  = states[:, :3]                          # (T+1, 3) scaled km
+    obs0 = obs_hist[0, :, :3]                     # (k, 3) — static
 
-    # per-step minimum separation (km)
-    rel = obs_hist[:, :, :3] - pos[:, None, :]  # (T+1, k, 3)
+    # per-step minimum separation to nearest obstacle (km)
+    rel     = obs_hist[:, :, :3] - pos[:, None, :]
     seps_km = np.linalg.norm(rel, axis=-1).min(axis=-1)   # (T+1,)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    # nominal CW ellipse (analytic: zero thrust from initial state)
+    x0    = states[0, 0]
+    theta = np.linspace(0, 2 * np.pi, 600)
+    nom_x = x0 * np.cos(theta)
+    nom_y = -2 * x0 * np.sin(theta)
 
-    # --- nominal ellipse ---
-    x0 = states[0, 0]
-    theta = np.linspace(0, 2 * np.pi, 500)
-    ax1.plot(x0 * np.cos(theta), -2 * x0 * np.sin(theta),
-             'k--', lw=1.2, alpha=0.6, label='Nominal orbit (zero thrust)')
+    fig = plt.figure(figsize=(15, 9))
+    ax1 = fig.add_subplot(2, 2, 1)   # heat-map view
+    ax2 = fig.add_subplot(2, 2, 2)   # nominal vs actual
+    ax3 = fig.add_subplot(2, 1, 2)   # min-sep + thrust timeline
 
-    # --- SABLAS trajectory, coloured by min-sep ---
+    def _add_obstacles(ax):
+        """Draw filled danger zones and safe-zone outlines on ax."""
+        for op in obs0:
+            # filled danger zone
+            ax.add_patch(mpatches.Circle((op[0], op[1]), dang_km,
+                                         color='red', alpha=0.18, zorder=1))
+            # danger zone border
+            ax.add_patch(mpatches.Circle((op[0], op[1]), dang_km,
+                                         color='red', fill=False, lw=1.5,
+                                         alpha=0.8, zorder=2))
+            # safe-zone boundary (dashed)
+            ax.add_patch(mpatches.Circle((op[0], op[1]), safe_km,
+                                         color='orange', fill=False, lw=1,
+                                         ls='--', alpha=0.5, zorder=2))
+            ax.plot(op[0], op[1], 'rx', ms=8, zorder=3)
+
+    # ── Panel 1: heat-map ──────────────────────────────────────────────
+    _add_obstacles(ax1)
+    ax1.plot(nom_x, nom_y, 'k--', lw=1.0, alpha=0.5, label='Nominal orbit', zorder=2)
     seps_clipped = np.clip(seps_km[:-1], 0, safe_km)
     sc = ax1.scatter(pos[:-1, 0], pos[:-1, 1], c=seps_clipped,
-                     cmap='RdYlGn', vmin=0, vmax=safe_km, s=4, zorder=3)
+                     cmap='RdYlGn', vmin=0, vmax=safe_km, s=5, zorder=4)
     plt.colorbar(sc, ax=ax1, label='Min sep (km)')
-    ax1.plot(pos[0, 0], pos[0, 1], 'go', ms=8, zorder=4, label='Start')
-    ax1.plot(pos[-1, 0], pos[-1, 1], 'b^', ms=8, zorder=4, label='End')
-
-    # --- obstacles ---
-    for op in obs0:
-        ax1.plot(op[0], op[1], 'rx', ms=8, zorder=5)
-        ax1.add_patch(mpatches.Circle((op[0], op[1]), dang_km,
-                                      color='red', fill=False, lw=1.5, alpha=0.7))
-        ax1.add_patch(mpatches.Circle((op[0], op[1]), safe_km,
-                                      color='orange', fill=False, lw=1, ls='--', alpha=0.4))
-
-    ax1.set_xlabel('Radial x (km)')
-    ax1.set_ylabel('Along-track y (km)')
-    ax1.set_aspect('equal')
-    ax1.legend(fontsize=8, loc='upper right')
-    ax1.set_title('Orbit trajectory (x-y plane)')
+    ax1.plot(pos[0, 0], pos[0, 1], 'go', ms=8, zorder=5, label='Start')
+    ax1.set_xlabel('Radial x (km)'); ax1.set_ylabel('Along-track y (km)')
+    ax1.set_aspect('equal'); ax1.legend(fontsize=8)
+    ax1.set_title('Trajectory (coloured by min separation)')
     ax1.grid(True, alpha=0.3)
 
-    # --- min-sep panel ---
-    ax2.plot(seps_km, 'b-', lw=1.5, label='Min separation')
-    ax2.axhline(dang_km, color='red', ls='--', lw=1.2, label=f'Dang dist {dang_km:.1f} km')
-    ax2.axhline(safe_km, color='orange', ls='--', lw=1.2, label=f'Safe dist {safe_km:.1f} km')
-    ax2.fill_between(range(len(seps_km)), 0, dang_km,
-                     color='red', alpha=0.07, label='Danger zone')
-    if u_hist is not None:
-        thrust = np.linalg.norm(u_hist, axis=-1)
-        ax2b = ax2.twinx()
-        ax2b.plot(thrust, color='purple', lw=0.8, alpha=0.5)
-        ax2b.set_ylabel('Thrust magnitude (norm)', color='purple', fontsize=8)
-        ax2b.tick_params(axis='y', labelcolor='purple')
-    ax2.set_xlabel('Step')
-    ax2.set_ylabel('Min separation (km)')
-    ax2.set_title('Min separation vs time')
-    ax2.legend(fontsize=8)
-    ax2.set_ylim(bottom=0)
+    # ── Panel 2: nominal vs actual ────────────────────────────────────
+    _add_obstacles(ax2)
+    ax2.plot(nom_x, nom_y, 'k--', lw=2.0, alpha=0.7, label='Nominal (zero thrust)', zorder=2)
+    ax2.plot(pos[:, 0], pos[:, 1], 'b-',  lw=1.5, label='SABLAS controller',       zorder=4)
+    ax2.plot(pos[0, 0], pos[0, 1], 'go', ms=8, zorder=5, label='Start')
+    ax2.plot(pos[-1, 0], pos[-1, 1], 'bs', ms=8, zorder=5, label='End')
+    ax2.set_xlabel('Radial x (km)'); ax2.set_ylabel('Along-track y (km)')
+    ax2.set_aspect('equal'); ax2.legend(fontsize=8)
+    ax2.set_title('Nominal orbit vs SABLAS trajectory')
     ax2.grid(True, alpha=0.3)
 
-    fig.suptitle('Orbit env — SABLAS controller evaluation', fontsize=11)
+    # ── Panel 3: timeline ─────────────────────────────────────────────
+    steps = np.arange(len(seps_km))
+    ax3.plot(steps, seps_km, 'b-', lw=1.5, label='Min separation')
+    ax3.axhline(dang_km, color='red',    ls='--', lw=1.2, label=f'Danger dist {dang_km:.1f} km')
+    ax3.axhline(safe_km, color='orange', ls='--', lw=1.2, label=f'Safe dist {safe_km:.1f} km')
+    ax3.fill_between(steps, 0, dang_km, color='red', alpha=0.10, label='Danger zone')
+    if u_hist is not None:
+        thrust = np.linalg.norm(u_hist, axis=-1)
+        ax3b = ax3.twinx()
+        ax3b.bar(np.arange(len(thrust)), thrust, color='purple', alpha=0.25, width=1.0)
+        ax3b.set_ylabel('Thrust magnitude', color='purple', fontsize=8)
+        ax3b.tick_params(axis='y', labelcolor='purple')
+    ax3.set_xlabel('Step'); ax3.set_ylabel('Min separation (km)')
+    ax3.set_title('Min separation and thrust vs time')
+    ax3.legend(fontsize=8, loc='upper right')
+    ax3.set_ylim(bottom=0); ax3.grid(True, alpha=0.3)
+
+    fig.suptitle('Orbit env — SABLAS controller evaluation', fontsize=12)
     plt.tight_layout()
     plt.savefig(out_path, dpi=150, bbox_inches='tight')
     print(f'plot saved → {out_path}')
