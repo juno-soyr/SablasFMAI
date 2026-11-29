@@ -14,6 +14,7 @@ import argparse
 import numpy as np
 import torch
 from envs.env_debris import Debris, TIME_UNIT, VEL_SCALE
+from envs.env_orbit import OrbitEnv
 from modules import config
 from modules import utils
 from modules.dataset import Dataset
@@ -32,8 +33,8 @@ def cpu_state_dict(model):
 
 def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=5,
          a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, prior_weight=0.5,
-         eps_deriv=0.3, avoid_weight=1.0):
-    env = Debris(seed=seed)
+         eps_deriv=0.3, avoid_weight=1.0, env_name='debris'):
+    env = OrbitEnv(seed=seed) if env_name == 'orbit' else Debris(seed=seed)
     n_state, k, m, n_pos = env.n_state, env.k_obstacle, env.m_control, env.n_pos
     torch.manual_seed(seed); np.random.seed(seed)
 
@@ -42,7 +43,7 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=
         sys.exit('--device cuda requested but torch cannot see a CUDA GPU (install a CUDA build of PyTorch)')
     gpu_id = 0 if use_cuda else -1
     print('training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu',
-          '| horizon', horizon, '| eps_action', eps_action, '| explore', explore_noise,
+          '| env', env_name, '| horizon', horizon, '| eps_action', eps_action, '| explore', explore_noise,
           '| a_max', a_max, '| dang_deriv_w', dang_deriv_weight, '| deriv_warmup', deriv_warmup, flush=True)
 
     nn_controller = NNController(n_state=n_state, k_obstacle=k, m_control=m)
@@ -157,7 +158,10 @@ if __name__ == '__main__':
     ap.add_argument('--avoid-weight', type=float, default=1.0,
                     help='weight on direct trajectory avoidance loss (relu(safe_dist - dist(xbar, obs))); '
                          '0 = off.  Much stronger controller gradient than the CBF derivative path.')
+    ap.add_argument('--env', default='debris', choices=['debris', 'orbit'],
+                    help='debris: station-keeping + moving debris (default); '
+                         'orbit: free CW orbit + static obstacles (drone-like)')
     a = ap.parse_args()
     main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
          a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.prior_weight, a.eps_deriv,
-         a.avoid_weight)
+         a.avoid_weight, a.env)
