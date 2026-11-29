@@ -73,7 +73,10 @@ report('no gradient through a saturated thruster',
        (gp_s is None or gp_s.abs().max().item() < 1e-9) and (gv_s is None or gv_s.abs().max().item() < 1e-9))
 
 # 4. one real update step runs and gives finite numbers
-loss, acc = tr.compute_loss(state, obstacle, u_nom, err, 0.1, 0.03, 1.0)
+# eps_action=0 so the action loss always contributes a gradient regardless of which
+# zone (safe/mid/dang) the test data falls in — avoids a spurious failure when
+# dang_deriv_weight=0 and all derivative-violating samples happen to be in the dang zone
+loss, acc = tr.compute_loss(state, obstacle, u_nom, err, 0.1, 0.03, 0.0)
 report('loss is finite', bool(torch.isfinite(loss)), '(loss {:.3f}, acc {})'.format(loss.item(), acc.numpy().round(2)))
 loss.backward()
 gc = sum(float(p.grad.abs().sum()) for p in ctrl.parameters() if p.grad is not None)
