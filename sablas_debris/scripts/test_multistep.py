@@ -8,7 +8,8 @@ sys.path.insert(1, os.path.abspath('.'))
 
 import numpy as np
 import torch
-from envs.env_debris import Debris, B_S
+from envs.env_debris import Debris, B_S, TIME_UNIT, VEL_SCALE
+from envs import cw_env as E
 from modules.network import CBF, NNController
 from modules.trainer_multistep import WindowDataset, MultiStepTrainer
 
@@ -77,4 +78,27 @@ report('loss is finite', bool(torch.isfinite(loss)), '(loss {:.3f}, acc {})'.for
 loss.backward()
 gc = sum(float(p.grad.abs().sum()) for p in ctrl.parameters() if p.grad is not None)
 report('controller receives a nonzero gradient', gc > 0, '(sum |grad| {:.2e})'.format(gc))
+
+# 5. dodge mask: [far static=1, dodgeable=1, doomed=0]
+#    a_max_scaled = U_MAX * TIME_UNIT / VEL_SCALE = 0.05 * 100 / 10 = 0.5
+#    dodgeable condition: (d - dang_dist) * a_max_scaled > closing_speed^2
+a_max_scaled = E.U_MAX * TIME_UNIT / VEL_SCALE           # 0.5 (scaled vel / scaled time)
+tr_dm = MultiStepTrainer(ctrl, cbf, ds, env.nominal_dynamics_torch, n_pos=env.n_pos, dt=env.dt,
+                         safe_dist=env.safe_dist, dang_dist=env.dang_dist, action_loss_weight=0.1,
+                         a_max=a_max_scaled)
+sc = torch.zeros(3, 6)   # spacecraft at origin, zero velocity, 3 test cases
+# obstacle state: [px, py, pz, vx, vy, vz] in scaled units (pos/1 km, vel/10 m/s)
+# far static:  d=10, closing=0  -> (10-2.5)*0.5 > 0  -> True
+# dodgeable:   d=3.5, closing=0.5 (5 m/s) -> 1.0*0.5 > 0.25 -> True
+# doomed:      d=3.5, closing=1.5 (15 m/s) -> 1.0*0.5 > 2.25 -> False
+obs_cases = torch.tensor([
+    [[10.0, 0., 0.,  0.0, 0., 0.]],   # far static
+    [[ 3.5, 0., 0., -0.5, 0., 0.]],   # dodgeable (obstacle moving toward spacecraft at 5 m/s)
+    [[ 3.5, 0., 0., -1.5, 0., 0.]],   # doomed  (obstacle closing at 15 m/s)
+])  # (3, 1, 6)
+dm = tr_dm.dodge_mask(sc, obs_cases)                     # (3, 1)
+expected = torch.tensor([[1.], [1.], [0.]])
+report('dodge mask [far=1, dodgeable=1, doomed=0]', (dm == expected).all().item(),
+       '(got {})'.format(dm.view(-1).tolist()))
+
 sys.exit(0 if ok else 1)

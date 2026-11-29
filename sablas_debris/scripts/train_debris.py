@@ -13,7 +13,7 @@ sys.path.insert(1, os.path.abspath('.'))
 import argparse
 import numpy as np
 import torch
-from envs.env_debris import Debris
+from envs.env_debris import Debris, TIME_UNIT, VEL_SCALE
 from modules import config
 from modules import utils
 from modules.dataset import Dataset
@@ -30,7 +30,8 @@ def cpu_state_dict(model):
     return {k_: v.detach().cpu() for k_, v in model.state_dict().items()}
 
 
-def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=5):
+def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=5,
+         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20):
     env = Debris(seed=seed)
     n_state, k, m, n_pos = env.n_state, env.k_obstacle, env.m_control, env.n_pos
     torch.manual_seed(seed); np.random.seed(seed)
@@ -40,7 +41,8 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=
         sys.exit('--device cuda requested but torch cannot see a CUDA GPU (install a CUDA build of PyTorch)')
     gpu_id = 0 if use_cuda else -1
     print('training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu',
-          '| horizon', horizon, '| eps_action', eps_action, '| explore', explore_noise, flush=True)
+          '| horizon', horizon, '| eps_action', eps_action, '| explore', explore_noise,
+          '| a_max', a_max, '| dang_deriv_w', dang_deriv_weight, '| deriv_warmup', deriv_warmup, flush=True)
 
     nn_controller = NNController(n_state=n_state, k_obstacle=k, m_control=m)
     cbf = CBF(n_state=n_state, k_obstacle=k, m_control=m)
@@ -60,7 +62,11 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=
         trainer = Trainer(nn_controller, cbf, dataset, env.nominal_dynamics_torch, **trainer_args)
     else:
         dataset = WindowDataset(**common)
-        trainer = MultiStepTrainer(nn_controller, cbf, dataset, env.nominal_dynamics_torch, **trainer_args)
+        # a_max: convert real m/s² to scaled vel / scaled time for dodge_mask
+        a_max_scaled = a_max * TIME_UNIT / VEL_SCALE
+        trainer = MultiStepTrainer(nn_controller, cbf, dataset, env.nominal_dynamics_torch,
+                                   a_max=a_max_scaled, dang_deriv_weight=dang_deriv_weight,
+                                   deriv_warmup=deriv_warmup, **trainer_args)
     win = {key: [] for key in ('state', 'obstacle', 'u_nominal', 'state_error')}   # last `horizon` steps
 
     state, obstacle, goal = env.reset()
@@ -105,9 +111,12 @@ def main(steps, seed, device='auto', eps_action=1.0, explore_noise=0.1, horizon=
             ready = dataset.ready()
         if np.mod(i, config.POLICY_UPDATE_INTERVAL) == 0 and i > 0 and ready:
             # upstream's eps_action = 0.2 caps the residual at ~0.01 m/s^2 here, far too little to dodge
-            loss_np, acc_np = trainer.train_cbf_and_controller(eps_action=eps_action)
-            print('step: {}, train h and u, loss: {:.3f}, safety rate: {:.3f}, '
-                  'episode collision rate: {:.3f}, acc: {}'.format(i, loss_np, safety_rate, collision_rate, acc_np), flush=True)
+            ret = trainer.train_cbf_and_controller(eps_action=eps_action)
+            loss_np, acc_np = ret[0], ret[1]
+            deriv_scale_str = ' deriv_scale: {:.2f},'.format(ret[2]) if len(ret) > 2 else ''
+            print('step: {}, train h and u, loss: {:.3f},{} safety rate: {:.3f}, '
+                  'episode collision rate: {:.3f}, acc: {}'.format(
+                      i, loss_np, deriv_scale_str, safety_rate, collision_rate, acc_np), flush=True)
             actor.load_state_dict(cpu_state_dict(nn_controller))      # refresh the data-collection copy
             torch.save(cpu_state_dict(cbf), './data/debris_cbf_weights.pth')
             torch.save(cpu_state_dict(nn_controller), './data/debris_controller_weights.pth')
@@ -132,5 +141,12 @@ if __name__ == '__main__':
                     help='free residual size in units of u_max (upstream drone: 0.2; 1.0 = full thrust)')
     ap.add_argument('--explore-noise', type=float, default=0.1,
                     help='std of noise added to the command while collecting data (0 = upstream)')
+    ap.add_argument('--a-max', type=float, default=0.05,
+                    help='max thrust in m/s² for the dodgeability filter (0 = enforce everywhere)')
+    ap.add_argument('--dang-deriv-weight', type=float, default=0.0,
+                    help='weight on derivative loss inside the keep-out zone (0 = drop it, 1 = upstream)')
+    ap.add_argument('--deriv-warmup', type=int, default=20,
+                    help='training updates before derivative losses reach full weight')
     a = ap.parse_args()
-    main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon)
+    main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
+         a.a_max, a.dang_deriv_weight, a.deriv_warmup)
