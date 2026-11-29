@@ -5,14 +5,92 @@ Debris pieces are stationary in the LVLH frame; episodes last one full CW orbit
 period (≈570 steps at dt=0.1) so the spacecraft completes a loop through the
 debris field.  Same scaled units, interface, and network dimensions as Debris.
 
+
+MAPPING FROM DRONE TO SPACECRAFT
+─────────────────────────────────
+The original SABLAS drone environment has:
+  • double-integrator dynamics: p'' = u
+  • static spherical obstacles at fixed positions
+  • nominal controller: PD toward a goal position
+  • the SABLAS controller adds a small residual to avoid obstacles
+
+Here each design element is translated to orbital mechanics:
+
+  Drone element              →  Spacecraft equivalent
+  ─────────────────────────────────────────────────────────────
+  Double integrator p''=u    →  Clohessy-Wiltshire (CW) relative motion:
+                                  p'' = A_pos p + A_vel v + u
+                                  (CW coupling adds Coriolis and tidal forces)
+  Static obstacles           →  Debris at fixed LVLH positions (zero velocity)
+  Nominal: PD to goal        →  Nominal: zero thrust (spacecraft coasts on
+                                  a natural CW orbit — the orbit itself is the
+                                  "goal trajectory" that returns periodically)
+  One episode: A → goal B    →  One episode: one complete CW orbit (closed loop)
+
+
+CLOHESSY-WILTSHIRE DYNAMICS
+────────────────────────────
+State s = [x, y, z, vx, vy, vz] in LVLH (radial x, along-track y, cross-track z).
+Equations of relative motion about a circular reference orbit with mean motion n:
+
+    x'' =  3n²x + 2n vy' + ux       (radial — tidal + Coriolis)
+    y'' = -2n vx'       + uy         (along-track — Coriolis only)
+    z'' = -n²z          + uz         (cross-track — simple harmonic)
+
+In matrix form:  ds/dt = A_CW s + B u,  where B = [0; I].
+
+Scaled for the SABLAS trainer (pos/1 km, vel/10 m/s, time/100 s):
+    ds/dτ = A_S s + B_S u_norm,  dt = 0.1 (one 10 s control period)
+    n_s = n · TIME_UNIT ≈ 0.1107 rad / scaled-time-unit
+    B_S[3:, :] = I · (TIME_UNIT · U_MAX / VEL_SCALE) = I · 0.5
+
+
+CLOSED-ORBIT INITIAL CONDITIONS
+────────────────────────────────
+The CW solution for general ICs (x0, y0, z0, vx0, vy0, vz0) has a secular
+along-track drift term unless the closed-orbit condition is satisfied:
+
+    vy0 = -2 · n · x0        (drift-free condition)
+
+With these ICs the exact trajectory is a 2:1 ellipse in the x-y plane:
+
+    x(τ) =  x0 · cos(n_s τ)
+    y(τ) = -2·x0 · sin(n_s τ)
+    z(τ) = 0
+    vx(τ) = -x0 · n_s · sin(n_s τ)
+    vy(τ) = -2·x0 · n_s · cos(n_s τ)
+
+Period T = 2π/n_s ≈ 56.7 (scaled) → ORBIT_STEPS ≈ 567 at dt = 0.1.
+Orbit semi-axes: radial = x0, along-track = 2·x0  (the 2:1 ratio is exact).
+
+
+RK4 REAL DYNAMICS vs EULER NOMINAL MODEL
+─────────────────────────────────────────
+The SABLAS trainer uses a nominal model (Euler CW) and a real model, with the
+mismatch captured in state_error.  For this environment:
+
+  Nominal (Euler, one sub-step):
+      s_{t+1} = s_t + dt · (A_S s_t + B_S u)                   [O(dt²) error]
+
+  Real (RK4, _N_RK4_SUB sub-steps, h = dt / _N_RK4_SUB):
+      k1 = A_S s + B_S u
+      k2 = A_S (s + h/2 · k1) + B_S u
+      k3 = A_S (s + h/2 · k2) + B_S u
+      k4 = A_S (s + h · k3)   + B_S u
+      s_{t+1} = s_t + h/6 · (k1 + 2k2 + 2k3 + k4)             [O(h⁴) error]
+
+The RK4 error is O(h⁴) = O((dt/4)⁴) ≈ 10⁻⁷ per step, which yields ~0.8 m
+secular drift per orbit vs ~36 m with the Euler nominal alone.
+
+  state_error = (state_next_RK4 − state_next_Euler) / dt
+
+This is the Euler truncation error (small, O(n_s² · dt)), non-zero at every
+step — the same real-vs-nominal mismatch structure as the Debris environment.
+
+
 Scaled units (same as env_debris):
     positions / 1 km, velocities / 10 m/s, time unit = 100 s, dt = 0.1
     dang_dist = 2.5, safe_dist = 5.0 (km)
-
-CW orbit starting at (x0, 0, 0) with vy = -2*n_s*x0 traces a 2:1 ellipse:
-    x(τ) = x0 * cos(n_s τ),  y(τ) = -2*x0 * sin(n_s τ)
-where n_s = N_MEAN * TIME_UNIT ≈ 0.1107 rad / scaled-time-unit.
-One full period: T = 2π / n_s ≈ 56.7 → ORBIT_STEPS ≈ 567 at dt=0.1.
 """
 import numpy as np
 from envs.env_debris import TIME_UNIT, POS_SCALE, VEL_SCALE, A_S, B_S
@@ -135,11 +213,12 @@ class OrbitEnv:
 
     @staticmethod
     def _rk4_step(s, u):
-        """One RK4-integrated CW step over dt using _N_RK4_SUB sub-steps.
+        """One RK4-integrated CW step over dt = DT/TIME_UNIT using _N_RK4_SUB sub-steps h.
 
-        Used for real-dynamics propagation; the Euler nominal_dynamics_np/torch
-        is the nominal model — the gap is the Euler truncation error, mirroring
-        the Debris env's real-vs-nominal mismatch.
+        Each sub-step evaluates the CW right-hand side f(s) = A_S s + B_S u four
+        times and blends them with the classic 4th-order weights:
+            s ← s + h/6 · (k1 + 2·k2 + 2·k3 + k4)
+        Local error O(h⁵); global error over one orbit O(h⁴) ≈ 0.8 m vs ~36 m Euler.
         """
         h = (E.DT / TIME_UNIT) / _N_RK4_SUB
         for _ in range(_N_RK4_SUB):
