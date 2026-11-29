@@ -53,7 +53,7 @@ def probe_grads(offset):
     net, tr.controller = tr.controller, (lambda x, o, un, er: un + next(it))
     xb, _ = tr.unroll(state, obstacle, u_nom, err)
     tr.controller = net
-    gp = torch.autograd.grad(xb[0, 1, 0], probe[0], allow_unused=True)[0]
+    gp = torch.autograd.grad(xb[0, 1, 0], probe[0], allow_unused=True, retain_graph=True)[0]
     gv = torch.autograd.grad(xb[0, 0, 3], probe[0], allow_unused=True)[0]
     return gp, gv
 
