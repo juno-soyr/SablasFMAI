@@ -23,7 +23,7 @@ import torch
 from envs.env_debris import Debris, POS_SCALE
 from envs.env_orbit import OrbitEnv
 from envs import cw_env as E
-from modules.network import CBF, NNController
+from modules.network import CBF, NNController, NNDynamics
 
 
 # ------------------------------------------------------------------ plotting
@@ -223,6 +223,18 @@ def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth'
         net.eval()
         print(f'loaded {label} from {path}')
 
+    # orbit: load learned dynamics model for consistent state_error computation
+    dyn_model = None
+    if env_name == 'orbit':
+        dyn_path = './data/orbit_dynamics_weights.pth'
+        if os.path.exists(dyn_path):
+            dyn_model = NNDynamics(n_state=n, m_control=m)
+            dyn_model.load_state_dict(torch.load(dyn_path, map_location='cpu'))
+            dyn_model.eval()
+            print(f'loaded dynamics model from {dyn_path}')
+        else:
+            print('orbit_dynamics_weights.pth not found — using Euler CW fallback for state_error')
+
     collisions = 0
     min_seps = []
     state_error = np.zeros(n, dtype=np.float32)
@@ -249,7 +261,15 @@ def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth'
                     torch.from_numpy(u_nom.reshape(1, m).astype(np.float32)),
                     torch.from_numpy(state_error.reshape(1, n).astype(np.float32)),
                 ).numpy().squeeze()
-            state_next, state_nominal_next, obstacle, goal, done = env.step(u)
+            state_next, state_nominal_next_euler, obstacle, goal, done = env.step(u)
+            if dyn_model is not None:
+                with torch.no_grad():
+                    s_t = torch.from_numpy(state.reshape(1, n).astype(np.float32))
+                    u_t = torch.from_numpy(u.reshape(1, m).astype(np.float32))
+                    ds_pred = dyn_model(s_t, u_t).numpy().squeeze()
+                state_nominal_next = state + env.dt * ds_pred
+            else:
+                state_nominal_next = state_nominal_next_euler
             state_error = (state_next - state_nominal_next) / env.dt
             state = state_next
             if recording:
