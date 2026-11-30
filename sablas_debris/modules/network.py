@@ -134,3 +134,29 @@ class ControlAffineDynamics(nn.Module):
         B = self.B_fc2(x).view(-1, self.n_state, self.m_control)
 
         return f, B
+
+
+class NNDynamics(nn.Module):
+    """Learned dynamics model: (state, u) → ds/dτ in scaled units.
+
+    Used by the orbit environment to replace the analytical CW nominal model.
+    Trained online from observed (state, u, state_next) transitions so the
+    trainer and state_error computation are model-free — no CW equations needed.
+
+    Architecture: two hidden layers with Tanh activations so the output is
+    smooth and bounded, matching the smooth CW dynamics it approximates.
+    """
+
+    def __init__(self, n_state=6, m_control=3, hidden=64):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_state + m_control, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, n_state),
+        )
+
+    def forward(self, state, u):
+        """state (..., n_state), u (..., m_control) → ds/dτ (..., n_state)."""
+        return self.net(torch.cat([state, u], dim=-1))
