@@ -1,9 +1,9 @@
 """Quick post-training evaluation.
 
-    python scripts/eval_debris.py [--episodes 200] [--seed 42] [--plot]
+    python scripts/eval_debris.py [--moving] [--model-error | --sysid] [--episodes 200] [--seed 42] [--plot]
 
-Loads ./data/debris_controller_weights.pth and ./data/debris_cbf_weights.pth,
-runs N episodes, and prints the collision rate and mean minimum separation.
+Loads the best weights trained for the same variant (see modules/debris_variants.py),
+runs N episodes in that variant, and prints the collision rate and mean minimum separation.
 
 With --plot the script also saves ./data/trajectory_plot.png showing the last
 episode's trajectory against the nominal reference and obstacles.
@@ -21,10 +21,9 @@ sys.path.insert(1, os.path.abspath('.'))
 import argparse
 import numpy as np
 import torch
-from envs.env_orbit import OrbitEnv
-from envs.env_orbit_moving import MovingDebrisOrbitEnv
 from envs import cw_env as E
 from modules.network import CBF, NNController
+from modules.debris_variants import add_variant_args, variant, make_env, weight_paths, describe
 
 
 # ------------------------------------------------------------------ plotting
@@ -258,9 +257,11 @@ def _plot_orbit_3d(states, nom_states, goal, obstacles, dang_km, safe_km, out_pa
 
 # ------------------------------------------------------------------ main eval
 
-def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth',
-         cbf_path='./data/debris_cbf_weights.pth', plot=False, moving=False):
-    env = MovingDebrisOrbitEnv(seed=seed) if moving else OrbitEnv(seed=seed)
+def main(episodes=200, seed=42, ctrl_path=None, cbf_path=None, plot=False, moving=False, mode='cw'):
+    env = make_env(moving, mode, seed)
+    paths = weight_paths(moving, mode)
+    ctrl_path, cbf_path = ctrl_path or paths['ctrl'], cbf_path or paths['cbf']
+    print(describe(moving, mode))
     if plot and moving:
         print('--plot draws debris at fixed positions, so it is skipped with --moving')
         plot = False
@@ -350,10 +351,11 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--episodes', type=int, default=200)
     ap.add_argument('--seed', type=int, default=42)
-    ap.add_argument('--ctrl', default='./data/debris_controller_weights.pth')
-    ap.add_argument('--cbf',  default='./data/debris_cbf_weights.pth')
-    ap.add_argument('--moving', action='store_true', help='moving debris field')
+    ap.add_argument('--ctrl', default=None, help='controller weights (default: best weights of this variant)')
+    ap.add_argument('--cbf',  default=None, help='CBF weights (default: best weights of this variant)')
+    add_variant_args(ap)
     ap.add_argument('--plot', action='store_true',
                     help='save trajectory plot of the last episode to ./data/trajectory_plot.png')
     a = ap.parse_args()
-    main(a.episodes, a.seed, a.ctrl, a.cbf, a.plot, a.moving)
+    moving, mode = variant(a)
+    main(a.episodes, a.seed, a.ctrl, a.cbf, a.plot, moving, mode)

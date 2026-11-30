@@ -13,9 +13,9 @@ sys.path.insert(1, os.path.abspath('.'))
 import argparse
 import numpy as np
 import torch
-from envs.env_orbit import OrbitEnv, TIME_UNIT, VEL_SCALE
-from envs.env_orbit_moving import MovingDebrisOrbitEnv
+from envs.env_orbit import TIME_UNIT, VEL_SCALE
 from modules import config
+from modules.debris_variants import add_variant_args, variant, make_env, weight_paths, describe
 from modules import utils
 from modules.dataset import Dataset
 from modules.trainer import Trainer
@@ -25,9 +25,6 @@ from envs import cw_env as E
 
 np.set_printoptions(4)
 
-# The evaluation scripts load the BEST weights; the latest ones are kept next to them.
-CBF_BEST, CTRL_BEST = './data/debris_cbf_weights.pth', './data/debris_controller_weights.pth'
-CBF_LAST, CTRL_LAST = './data/debris_cbf_weights_last.pth', './data/debris_controller_weights_last.pth'
 MIN_EPISODES = 5    # episodes a controller must have run before it can be scored
 
 
@@ -38,10 +35,11 @@ def cpu_state_dict(model):
 
 def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=1,
          a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, eps_deriv=0.3, moving=False,
-         model_error=False, estimated_param=None, max_steps=600):
-    env_kwargs = dict(seed=seed, model_error=model_error, estimated_param=estimated_param,
-                      max_steps=max_steps)
-    env = MovingDebrisOrbitEnv(**env_kwargs) if moving else OrbitEnv(**env_kwargs)
+         mode='cw', max_steps=600):
+    env = make_env(moving, mode, seed, max_steps=max_steps)
+    # the evaluation scripts load the BEST weights; the latest ones are kept next to them
+    paths = weight_paths(moving, mode)
+    CBF_BEST, CTRL_BEST, CBF_LAST, CTRL_LAST = paths['cbf'], paths['ctrl'], paths['cbf_last'], paths['ctrl_last']
     if moving and horizon == 1:
         print('WARNING: --moving with --horizon 1: the upstream one-step Trainer evaluates h_next against the '
               'current debris positions (static assumption); use --horizon K > 1 to train on the real next '
@@ -53,7 +51,7 @@ def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=
     if use_cuda and not torch.cuda.is_available():
         sys.exit('--device cuda requested but torch cannot see a CUDA GPU (install a CUDA build of PyTorch)')
     gpu_id = 0 if use_cuda else -1
-    print('debris:', 'moving' if moving else 'static', '| training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu',
+    print(describe(moving, mode), '| weights', CBF_BEST.replace('_cbf_weights.pth', '_*'), '| training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu',
           '| horizon', horizon, '| eps_action', eps_action, '| explore', explore_noise,
           '| a_max', a_max, '| dang_deriv_w', dang_deriv_weight, '| deriv_warmup', deriv_warmup, flush=True)
 
@@ -198,30 +196,14 @@ if __name__ == '__main__':
                     help='(--horizon > 1 only) weight on derivative loss inside the keep-out zone (0 = drop it, 1 = upstream)')
     ap.add_argument('--deriv-warmup', type=int, default=20,
                     help='(--horizon > 1 only) training updates before derivative losses reach full weight')
-    ap.add_argument('--moving', action='store_true',
-                    help='moving debris (envs/env_orbit_moving.py) instead of the static field')
     ap.add_argument('--eps-deriv', type=float, default=0.3,
                     help='minimum dodgeability-derivative margin (analytic CBF scale: safe~1.25, '
                          'mid~0–1.25); 0.3 creates violations in mid zone for 5–10 m/s closing')
-    ap.add_argument('--model-error', action='store_true',
-                    help='use ECI + J2 + thruster errors as the real dynamics (black-box mode); '
-                         'nominal model stays analytic CW')
-    ap.add_argument('--sysid', action='store_true',
-                    help='load data/estimated_model_orbit.npz as the nominal model '
-                         '(requires running sysid_orbit.py first; implies --model-error)')
+    add_variant_args(ap)
     ap.add_argument('--max-steps', type=int, default=600,
                     help='episode length cap in control steps of 10 s (600 = 100 min, ~1 orbit)')
     a = ap.parse_args()
-    if a.sysid:
-        a.model_error = True
-    estimated_param = None
-    if a.sysid:
-        f = './data/estimated_model_orbit.npz'
-        if not os.path.exists(f):
-            sys.exit(f'--sysid: {f} not found — run python scripts/sysid_orbit.py first')
-        estimated_param = np.load(f)
-        print(f'loaded estimated model from {f}', flush=True)
-
+    moving, mode = variant(a)
     main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
-         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.eps_deriv, a.moving,
-         model_error=a.model_error, estimated_param=estimated_param, max_steps=a.max_steps)
+         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.eps_deriv, moving,
+         mode=mode, max_steps=a.max_steps)

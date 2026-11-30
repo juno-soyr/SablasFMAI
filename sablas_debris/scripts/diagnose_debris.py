@@ -1,6 +1,6 @@
 """Diagnose a trained debris CBF + controller (run from the repo root, after train_debris.py).
 
-    python scripts/diagnose_debris.py
+    python scripts/diagnose_debris.py [--moving] [--model-error | --sysid]
 
 Prints (1) h against distance for debris straight ahead, (2) how many ReLU units are dead and
 whether h is a constant, (3) how far the controller deviates from the nominal command.
@@ -9,17 +9,24 @@ import os
 import sys
 sys.path.insert(1, os.path.abspath('.'))
 
+import argparse
 import numpy as np
 import torch
-from envs.env_orbit import OrbitEnv
 from modules.network import CBF, NNController
+from modules.debris_variants import add_variant_args, variant, make_env, weight_paths, describe
 
-env = OrbitEnv(seed=123)
+ap = argparse.ArgumentParser()
+add_variant_args(ap)
+moving, mode = variant(ap.parse_args())
+paths = weight_paths(moving, mode)
+print(describe(moving, mode), '| weights', paths['cbf'], paths['ctrl'])
+
+env = make_env(moving, mode, seed=123)
 k = env.k_obstacle
 cbf = CBF(n_state=6, k_obstacle=k, m_control=3)
 ctrl = NNController(n_state=6, k_obstacle=k, m_control=3)
-cbf.load_state_dict(torch.load('./data/debris_cbf_weights.pth', map_location='cpu')); cbf.eval()
-ctrl.load_state_dict(torch.load('./data/debris_controller_weights.pth', map_location='cpu')); ctrl.eval()
+cbf.load_state_dict(torch.load(paths['cbf'], map_location='cpu')); cbf.eval()
+ctrl.load_state_dict(torch.load(paths['ctrl'], map_location='cpu')); ctrl.eval()
 
 # 1. h vs distance: spacecraft at the origin, debris on the x axis, closing at 0 or 10 m/s
 print('1) h vs distance (keep-out radius 2.5, safe distance 5.0; want h < 0 inside 2.5 and h > 0 beyond 5)')
