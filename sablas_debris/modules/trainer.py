@@ -3,8 +3,6 @@ from torch import nn
 import numpy as np
 
 
-# MODIFIED for moving obstacles: the barrier at the next step is evaluated against the
-# obstacles' next positions (obstacle_next from the dataset) instead of the current ones.
 class Trainer(object):
 
     def __init__(self, 
@@ -53,16 +51,14 @@ class Trainer(object):
         for i in range(opt_iter):
             # state (bs, n_state), obstacle (bs, k_obstacle, n_state)
             # u_nominal (bs, m_control), state_next (bs, n_state)
-            state, obstacle, u_nominal, state_next, state_error, obstacle_next = self.dataset.sample_data(batch_size)
+            state, obstacle, u_nominal, state_next, state_error = self.dataset.sample_data(batch_size)
             state = torch.from_numpy(state)
             obstacle = torch.from_numpy(obstacle)
-            obstacle_next = torch.from_numpy(obstacle_next)
             state_next = torch.from_numpy(state_next)
 
             if self.gpu_id >= 0:
                 state = state.cuda(self.gpu_id)
                 obstacle = obstacle.cuda(self.gpu_id)
-                obstacle_next = obstacle_next.cuda(self.gpu_id)
                 state_next = state_next.cuda(self.gpu_id)
 
             safe_mask, dang_mask, mid_mask = self.get_mask(state, obstacle)
@@ -78,7 +74,7 @@ class Trainer(object):
             acc_h_safe = torch.sum((h >= 0).float() * safe_mask) / (1e-5 + num_safe)
             acc_h_dang = torch.sum((h < 0).float() * dang_mask) / (1e-5 + num_dang)
 
-            h_next = self.cbf(state_next, obstacle_next)   # MODIFIED: moving obstacles
+            h_next = self.cbf(state_next, obstacle)
             deriv_cond = (h_next - h) / self.dt + h
 
             loss_deriv_safe = torch.sum(nn.ReLU()(-deriv_cond) * safe_mask) / (1e-5 + num_safe)
@@ -118,10 +114,9 @@ class Trainer(object):
         for i in range(opt_iter):
             # state (bs, n_state), obstacle (bs, k_obstacle, n_state)
             # u_nominal (bs, m_control), state_next (bs, n_state)
-            state, obstacle, u_nominal, state_next, state_error, obstacle_next = self.dataset.sample_data(batch_size)
+            state, obstacle, u_nominal, state_next, state_error = self.dataset.sample_data(batch_size)
             state = torch.from_numpy(state)
             obstacle = torch.from_numpy(obstacle)
-            obstacle_next = torch.from_numpy(obstacle_next)
             u_nominal = torch.from_numpy(u_nominal)
             state_next = torch.from_numpy(state_next)
             state_error = torch.from_numpy(state_error)
@@ -129,7 +124,6 @@ class Trainer(object):
             if self.gpu_id >= 0:
                 state = state.cuda(self.gpu_id)
                 obstacle = obstacle.cuda(self.gpu_id)
-                obstacle_next = obstacle_next.cuda(self.gpu_id)
                 u_nominal = u_nominal.cuda(self.gpu_id)
                 state_next = state_next.cuda(self.gpu_id)
                 state_error = state_error.cuda(self.gpu_id)
@@ -144,7 +138,7 @@ class Trainer(object):
 
             state_next_with_grad = state_next_nominal + (state_next - state_next_nominal).detach()
 
-            h_next = self.cbf(state_next_with_grad, obstacle_next)   # MODIFIED: moving obstacles
+            h_next = self.cbf(state_next_with_grad, obstacle)
             deriv_cond = (h_next - h) / self.dt + h
 
             num_safe = torch.sum(safe_mask)
@@ -187,10 +181,9 @@ class Trainer(object):
         for i in range(opt_iter):
             # state (bs, n_state), obstacle (bs, k_obstacle, n_state)
             # u_nominal (bs, m_control), state_next (bs, n_state)
-            state, obstacle, u_nominal, state_next, state_error, obstacle_next = self.dataset.sample_data(batch_size)
+            state, obstacle, u_nominal, state_next, state_error = self.dataset.sample_data(batch_size)
             state = torch.from_numpy(state)
             obstacle = torch.from_numpy(obstacle)
-            obstacle_next = torch.from_numpy(obstacle_next)
             u_nominal = torch.from_numpy(u_nominal)
             state_next = torch.from_numpy(state_next)
             state_error = torch.from_numpy(state_error)
@@ -198,7 +191,6 @@ class Trainer(object):
             if self.gpu_id >= 0:
                 state = state.cuda(self.gpu_id)
                 obstacle = obstacle.cuda(self.gpu_id)
-                obstacle_next = obstacle_next.cuda(self.gpu_id)
                 u_nominal = u_nominal.cuda(self.gpu_id)
                 state_next = state_next.cuda(self.gpu_id)
                 state_error = state_error.cuda(self.gpu_id)
@@ -213,7 +205,7 @@ class Trainer(object):
 
             state_next_with_grad = state_next_nominal + (state_next - state_next_nominal).detach()
 
-            h_next = self.cbf(state_next_with_grad, obstacle_next)   # MODIFIED: moving obstacles
+            h_next = self.cbf(state_next_with_grad, obstacle)
             deriv_cond = (h_next - h) / self.dt + h
 
             num_safe = torch.sum(safe_mask)

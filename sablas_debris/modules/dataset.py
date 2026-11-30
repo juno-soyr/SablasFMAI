@@ -47,7 +47,8 @@ class Dataset(object):
             self.buffer_mid = self.buffer_mid[-self.buffer_size:]
 
     def sample_data(self, batch_size):
-        """Returns s, o, u, s_next, e, o_next (o_next is new: obstacles at the next step)."""
+        """Returns s, o, u, s_next, e, as in the original repo (o_next is stored but not returned,
+        because the original Trainer evaluates h_next against the current obstacles)."""
         num_safe = batch_size // 3
         num_dang = batch_size // 3
         num_mid = batch_size - num_safe - num_dang
@@ -63,7 +64,7 @@ class Dataset(object):
         e = np.concatenate([e_safe, e_dang, e_mid], axis=0)
         o_next = np.concatenate([o_next_safe, o_next_dang, o_next_mid], axis=0)
 
-        return s, o, u, s_next, e, o_next
+        return s, o, u, s_next, e
 
     def sample_data_from_buffer(self, batch_size, buffer):
         indices = np.random.randint(len(buffer), size=(batch_size))
