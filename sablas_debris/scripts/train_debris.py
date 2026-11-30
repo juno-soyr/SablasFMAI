@@ -38,8 +38,9 @@ def cpu_state_dict(model):
 
 def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=1,
          a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, eps_deriv=0.3, moving=False,
-         model_error=False, estimated_param=None):
-    env_kwargs = dict(seed=seed, model_error=model_error, estimated_param=estimated_param)
+         model_error=False, estimated_param=None, max_steps=600):
+    env_kwargs = dict(seed=seed, model_error=model_error, estimated_param=estimated_param,
+                      max_steps=max_steps)
     env = MovingDebrisOrbitEnv(**env_kwargs) if moving else OrbitEnv(**env_kwargs)
     if moving and horizon == 1:
         print('WARNING: --moving with --horizon 1: the upstream one-step Trainer evaluates h_next against the '
@@ -208,6 +209,8 @@ if __name__ == '__main__':
     ap.add_argument('--sysid', action='store_true',
                     help='load data/estimated_model_orbit.npz as the nominal model '
                          '(requires running sysid_orbit.py first; implies --model-error)')
+    ap.add_argument('--max-steps', type=int, default=600,
+                    help='episode length cap in control steps of 10 s (600 = 100 min, ~1 orbit)')
     a = ap.parse_args()
     if a.sysid:
         a.model_error = True
@@ -221,4 +224,4 @@ if __name__ == '__main__':
 
     main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
          a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.eps_deriv, a.moving,
-         model_error=a.model_error, estimated_param=estimated_param)
+         model_error=a.model_error, estimated_param=estimated_param, max_steps=a.max_steps)
