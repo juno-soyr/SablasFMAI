@@ -37,8 +37,10 @@ def cpu_state_dict(model):
 
 
 def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=1,
-         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, eps_deriv=0.3, moving=False):
-    env = MovingDebrisOrbitEnv(seed=seed) if moving else OrbitEnv(seed=seed)
+         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, eps_deriv=0.3, moving=False,
+         model_error=False, estimated_param=None):
+    env_kwargs = dict(seed=seed, model_error=model_error, estimated_param=estimated_param)
+    env = MovingDebrisOrbitEnv(**env_kwargs) if moving else OrbitEnv(**env_kwargs)
     if moving and horizon == 1:
         print('WARNING: --moving with --horizon 1: the upstream one-step Trainer evaluates h_next against the '
               'current debris positions (static assumption); use --horizon K > 1 to train on the real next '
@@ -200,6 +202,23 @@ if __name__ == '__main__':
     ap.add_argument('--eps-deriv', type=float, default=0.3,
                     help='minimum dodgeability-derivative margin (analytic CBF scale: safe~1.25, '
                          'mid~0–1.25); 0.3 creates violations in mid zone for 5–10 m/s closing')
+    ap.add_argument('--model-error', action='store_true',
+                    help='use ECI + J2 + thruster errors as the real dynamics (black-box mode); '
+                         'nominal model stays analytic CW')
+    ap.add_argument('--sysid', action='store_true',
+                    help='load data/estimated_model_orbit.npz as the nominal model '
+                         '(requires running sysid_orbit.py first; implies --model-error)')
     a = ap.parse_args()
+    if a.sysid:
+        a.model_error = True
+    estimated_param = None
+    if a.sysid:
+        f = './data/estimated_model_orbit.npz'
+        if not os.path.exists(f):
+            sys.exit(f'--sysid: {f} not found — run python scripts/sysid_orbit.py first')
+        estimated_param = np.load(f)
+        print(f'loaded estimated model from {f}', flush=True)
+
     main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
-         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.eps_deriv, a.moving)
+         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.eps_deriv, a.moving,
+         model_error=a.model_error, estimated_param=estimated_param)
