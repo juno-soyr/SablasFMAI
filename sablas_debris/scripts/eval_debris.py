@@ -12,6 +12,8 @@ Nominal reference shown in the plot: the go-to-goal trajectory of the nominal
 controller alone, from the same start and goal (SABLAS disabled).  Four panels:
 overview zoomed to the debris the path comes near, close-up of the avoidance
 manoeuvre, min-sep / thrust vs time, displacement from nominal vs time.
+A second figure, ./data/trajectory_3d.png, shows the same episode in 3-D with the
+debris keep-out spheres (the 2-D panels drop the cross-track coordinate z).
 """
 import os, sys
 sys.path.insert(1, os.path.abspath('.'))
@@ -20,6 +22,7 @@ import argparse
 import numpy as np
 import torch
 from envs.env_orbit import OrbitEnv
+from envs.env_orbit_moving import MovingDebrisOrbitEnv
 from envs import cw_env as E
 from modules.network import CBF, NNController
 
@@ -182,11 +185,85 @@ def _plot_orbit(states, nom_states, goal, obstacles, u_hist, dang_km, safe_km, o
     plt.show()
 
 
+def _plot_orbit_3d(states, nom_states, goal, obstacles, dang_km, safe_km, out_path):
+    """3-D view of the same episode in the LVLH frame (x radial, y along-track, z cross-track).
+
+    Every debris piece is drawn as its keep-out sphere (radius dang_km); pieces the path
+    comes within safe_km of are drawn darker. The SABLAS path is coloured by the true 3-D
+    minimum separation, as in panel 1 of the 2-D plot; the dashed line is the nominal path.
+    A segment joins the closest-approach point to the debris piece it is closest to.
+    Drag the axes in the interactive window to rotate.
+    """
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d.art3d import Line3DCollection
+
+    pos, nom_pos, obs = states[:, :3], nom_states[:, :3], obstacles[:, :3]
+    seps_all = np.linalg.norm(obs[None, :, :] - pos[:, None, :], axis=-1)   # (T+1, N)
+    seps_km = seps_all.min(axis=-1)
+    i_ca = int(np.argmin(seps_km))
+    j_ca = int(np.argmin(seps_all[i_ca]))
+    near = seps_all.min(axis=0) < safe_km                                    # pieces the path passes near
+
+    fig = plt.figure(figsize=(10, 9))
+    ax = fig.add_subplot(projection='3d')
+
+    # keep-out spheres
+    uu, vv = np.meshgrid(np.linspace(0, 2 * np.pi, 24), np.linspace(0, np.pi, 12))
+    sx, sy, sz = np.cos(uu) * np.sin(vv), np.sin(uu) * np.sin(vv), np.cos(vv)
+    for j, op in enumerate(obs):
+        ax.plot_surface(op[0] + dang_km * sx, op[1] + dang_km * sy, op[2] + dang_km * sz,
+                        color='red', alpha=0.30 if near[j] else 0.07, linewidth=0, shade=False)
+        ax.scatter(*op, color='red', marker='x', s=30, alpha=1.0 if near[j] else 0.4)
+
+    # view: equal-scale cube around the debris field, start and goal (3-D axes do not clip,
+    # so path points outside the cube are hidden instead)
+    pts = np.vstack([obs, pos[:1], goal[None, :3]])
+    c = 0.5 * (pts.min(axis=0) + pts.max(axis=0))
+    half = 0.5 * (pts.max(axis=0) - pts.min(axis=0)).max() + dang_km
+    inside = lambda p: np.all(np.abs(p - c) <= half, axis=-1)
+    left_view = not inside(pos).all()
+
+    # nominal and SABLAS paths
+    nom_vis = np.where(inside(nom_pos)[:, None], nom_pos, np.nan)
+    ax.plot(nom_vis[:, 0], nom_vis[:, 1], nom_vis[:, 2], 'k--', lw=1.2, alpha=0.7, label='Nominal (go-to-goal)')
+    keep = inside(pos[:-1]) & inside(pos[1:])
+    segs = np.stack([pos[:-1], pos[1:]], axis=1)[keep]
+    lc = Line3DCollection(segs, cmap='RdYlGn', norm=plt.Normalize(0, safe_km), linewidths=2.5)
+    lc.set_array(np.clip(seps_km[:-1][keep], 0, safe_km))
+    ax.add_collection3d(lc)
+    fig.colorbar(lc, ax=ax, shrink=0.6, pad=0.08, label='Min separation, 3-D (km)')
+
+    # markers
+    ax.scatter(*pos[0], color='green', s=60, label='Start', depthshade=False)
+    ax.scatter(*goal[:3], color='black', marker='*', s=150, label='Goal', depthshade=False)
+    ax.scatter(*pos[i_ca], facecolors='none', edgecolors='blue', s=150, linewidths=2, depthshade=False,
+               label=f'Closest approach (step {i_ca}, {seps_km[i_ca]:.2f} km)')
+    ax.plot(*np.stack([pos[i_ca], obs[j_ca]]).T, color='blue', lw=1, ls=':')
+
+    ax.set_xlim(c[0] - half, c[0] + half); ax.set_ylim(c[1] - half, c[1] + half)
+    ax.set_zlim(c[2] - half, c[2] + half); ax.set_box_aspect((1, 1, 1))
+    ax.set_xlabel('Radial x (km)'); ax.set_ylabel('Along-track y (km)'); ax.set_zlabel('Cross-track z (km)')
+    title = f'Episode in 3-D (keep-out spheres r = {dang_km:.1f} km; darker = passed within {safe_km:.1f} km)'
+    if left_view:
+        title += (f'\npath leaves the debris field (up to {np.abs(pos - c).max():.0f} km from its centre); '
+                  'the part outside the view is not drawn')
+    ax.set_title(title)
+    ax.legend(fontsize=8, loc='upper left')
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=150, bbox_inches='tight')
+    print(f'plot saved → {out_path}')
+    plt.show()
+
+
 # ------------------------------------------------------------------ main eval
 
 def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth',
-         cbf_path='./data/debris_cbf_weights.pth', plot=False):
-    env = OrbitEnv(seed=seed)
+         cbf_path='./data/debris_cbf_weights.pth', plot=False, moving=False):
+    env = MovingDebrisOrbitEnv(seed=seed) if moving else OrbitEnv(seed=seed)
+    if plot and moving:
+        print('--plot draws debris at fixed positions, so it is skipped with --moving')
+        plot = False
     n, k, m = env.n_state, env.k_obstacle, env.m_control
     dang_km = env.dang_dist   # already in scaled km
     safe_km = env.safe_dist
@@ -266,6 +343,8 @@ def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth'
         nom_states.append(s_nom + env.dt * env.nominal_dynamics_np(s_nom, u_n))
     _plot_orbit(states_arr, np.array(nom_states), env.goal, env.obstacle,
                 u_arr, dang_km, safe_km, out)
+    _plot_orbit_3d(states_arr, np.array(nom_states), env.goal, env.obstacle,
+                   dang_km, safe_km, './data/trajectory_3d.png')
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
@@ -273,7 +352,8 @@ if __name__ == '__main__':
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--ctrl', default='./data/debris_controller_weights.pth')
     ap.add_argument('--cbf',  default='./data/debris_cbf_weights.pth')
+    ap.add_argument('--moving', action='store_true', help='moving debris field')
     ap.add_argument('--plot', action='store_true',
                     help='save trajectory plot of the last episode to ./data/trajectory_plot.png')
     a = ap.parse_args()
-    main(a.episodes, a.seed, a.ctrl, a.cbf, a.plot)
+    main(a.episodes, a.seed, a.ctrl, a.cbf, a.plot, a.moving)

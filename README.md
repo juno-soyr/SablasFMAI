@@ -16,12 +16,12 @@ Install the dependencies (`pip install -r requirements.txt`), then run everythin
 ```bash
 cd sablas_debris
 python -m envs.env_orbit                         # sanity check: nominal controller only, no learning
-python scripts/train_debris.py --horizon 1       # SABLAS as in the paper (one-step trainer)
-python scripts/train_debris.py                   # multi-step variant (default --horizon 5), see below
+python scripts/train_debris.py                   # SABLAS one-step trainer (default --horizon 1)
+python scripts/train_debris.py --horizon 5       # multi-step variant with an analytic barrier, see below
 python scripts/eval_debris.py --episodes 200 --plot
 ```
 
-Training writes `data/debris_cbf_weights.pth` and `data/debris_controller_weights.pth` after every update (every 5000 environment steps).
+Training updates the networks every 5000 environment steps. Each controller is scored on the episodes it runs before the next update: the fraction that reach the goal without a collision. The best-scoring weights are kept as `data/debris_cbf_weights.pth` and `data/debris_controller_weights.pth`, which the evaluation scripts load; the latest weights are saved as `data/debris_*_weights_last.pth`. A new run overwrites both.
 A GPU is used automatically when PyTorch can see one; `--device cpu|cuda` forces a choice.
 `data/` is git-ignored, so trained weights are not in the repository.
 
@@ -112,19 +112,18 @@ _Paper: Alg. 1 and the 10⁶ samples of Sec. V-D._
 
 `--horizon` selects the trainer:
 
-- **`--horizon 1`: SABLAS as in the paper.** Uses `modules/trainer.py` unchanged; the barrier and the controller are learned together.
-- **`--horizon K > 1` (default 5): multi-step variant.** Uses [`MultiStepTrainer`](sablas_debris/modules/trainer_multistep.py#L83), which is not in the paper or the authors' code. It differs in three ways:
+- **`--horizon 1` (default): SABLAS as in the paper.** Uses `modules/trainer.py` unchanged; the barrier and the controller are learned together.
+- **`--horizon K > 1`: multi-step variant.** Uses [`MultiStepTrainer`](sablas_debris/modules/trainer_multistep.py#L83), which is not in the paper or the authors' code. It differs in three ways:
   - The next-state construction is chained over `K` consecutive real transitions, so the gradient reaches every earlier command in the window. One thrust step changes the velocity but not the position, so a one-step look-ahead gives the controller very little gradient.
   - **The barrier is not learned.** It is the fixed formula [`analytic_h`](sablas_debris/modules/trainer_multistep.py#L121), `h = (d − dang_dist)·a_max − max(closing speed, 0)²`, which is negative when the spacecraft can no longer stop before the keep-out zone. Only the controller is trained; the saved CBF weights stay at their initial values.
   - The derivative condition is dropped inside the keep-out zone (`--dang-deriv-weight 0`), ramped in over the first 20 updates (`--deriv-warmup`), and the command is clamped to |u| ≤ 1 inside the nominal model.
 
-  `--prior-weight` and `--avoid-weight` are accepted but currently have no effect.
+  `--a-max`, `--dang-deriv-weight` and `--deriv-warmup` only affect this variant.
 
 **Settings that differ from the paper.** Command-line defaults in `train_debris.py`:
 
 | Flag | Default | Upstream / paper |
 | --- | --- | --- |
-| `--horizon` | 5 | 1 |
 | `--eps-action` (allowed deviation from `u_nom` before it is penalised) | 1.0 | 0.2 |
 | `--eps-deriv` (margin on the derivative condition) | 0.3 | 0.03 |
 | `--explore-noise` (std of noise added to the command while collecting data) | 0.1 | 0 |
@@ -132,7 +131,7 @@ _Paper: Alg. 1 and the 10⁶ samples of Sec. V-D._
 The paper's setup in this environment is therefore:
 
 ```bash
-python scripts/train_debris.py --horizon 1 --eps-action 0.2 --eps-deriv 0.03 --explore-noise 0
+python scripts/train_debris.py --eps-action 0.2 --eps-deriv 0.03 --explore-noise 0
 ```
 
 ## Status

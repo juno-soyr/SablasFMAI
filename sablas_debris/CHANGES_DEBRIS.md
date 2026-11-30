@@ -39,6 +39,18 @@ Base: upstream commit 2ba1c5c (2021-09-17). Everything not listed here is unchan
   construction over them (value = real state, gradient = nominal model through all earlier commands) and
   applies the barrier condition at every step with the real next obstacles. The command is saturated
   (|u| <= 1) inside the nominal model, so there is no gradient through a saturated thruster.
-- `train_debris.py --horizon K` (default 5); `--horizon 1` runs the repo's one-step Trainer unchanged.
+- `train_debris.py --horizon K` (default 1 = the repo's one-step Trainer unchanged); K > 1 uses `MultiStepTrainer`,
+  whose barrier is the fixed analytic `h = (d - dang_dist) * a_max - closing^2` (only the controller is trained).
 - `scripts/test_multistep.py` (needs torch) checks the chained values, d p[t+2]/d u[t] = dt^2 B,
   the zero gradient under saturation, and that the controller receives a gradient.
+
+## Moving debris (new, `envs/env_orbit_moving.py`)
+- `MovingDebrisOrbitEnv(OrbitEnv)`: same spacecraft, debris now drifts under free CW dynamics (exact
+  `Phi = expm(A_S dt)`, no thrust, no noise). 12 background pieces on bounded CW relative orbits (stay in the
+  field) + 4 conjunction pieces aimed at the nominal go-to-goal path (closest approach at a random step,
+  3-20 m/s relative, miss <= 250 m, placed by propagating backwards). Observations carry the real debris velocity.
+- `envs/env_orbit.py`: `step` calls `_advance_obstacles()` and `get_obstacle` uses `_obstacle_velocity()`
+  (no-op / zeros for the static field, so `OrbitEnv` behaves exactly as before).
+- `--moving` flag on `train_debris.py`, `test_debris.py`, `eval_debris.py` (`--plot` is skipped with `--moving`).
+  Use `--horizon K > 1` for training: the upstream one-step Trainer assumes the obstacles do not move.
+- `python -m envs.env_orbit_moving`: nominal controller alone enters the keep-out zone in 50/50 episodes.

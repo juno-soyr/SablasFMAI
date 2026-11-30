@@ -11,6 +11,7 @@ import argparse
 import numpy as np
 import torch
 from envs.env_orbit import OrbitEnv
+from envs.env_orbit_moving import MovingDebrisOrbitEnv
 from modules.network import NNController
 from envs import cw_env as E
 
@@ -42,6 +43,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--episodes', type=int, default=200)
     ap.add_argument('--seed', type=int, default=99, help='test seed (training uses 0)')
+    ap.add_argument('--moving', action='store_true', help='moving debris field')
     ap.add_argument('--weights', default='./data/debris_controller_weights.pth')
     a = ap.parse_args()
 
@@ -49,6 +51,7 @@ if __name__ == '__main__':
     ctrl.load_state_dict(torch.load(a.weights, map_location='cpu'))
     ctrl.eval()
     for name, c in (('nominal', None), ('SABLAS', ctrl)):
-        ms = run(OrbitEnv(seed=a.seed), c, a.episodes)            # same seed -> same episodes
+        Env = MovingDebrisOrbitEnv if a.moving else OrbitEnv
+        ms = run(Env(seed=a.seed), c, a.episodes)            # same seed -> same episodes
         print('{:8s} collisions {:5.1f}%   median min sep {:7.0f} m   5th pct {:7.0f} m'.format(
             name, 100 * np.mean(ms < E.D_SAFE), np.median(ms), np.percentile(ms, 5)))

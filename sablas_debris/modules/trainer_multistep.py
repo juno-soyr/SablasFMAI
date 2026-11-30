@@ -92,13 +92,11 @@ class MultiStepTrainer(Trainer):
     """
 
     def __init__(self, *args, a_max=0.0, dang_deriv_weight=0.0, deriv_warmup=20,
-                 prior_weight=0.5, avoid_weight=1.0, **kwargs):
+                 **kwargs):
         super().__init__(*args, **kwargs)
         self.a_max = a_max
         self.dang_deriv_weight = dang_deriv_weight
         self.deriv_warmup = deriv_warmup
-        self.prior_weight = prior_weight
-        self.avoid_weight = avoid_weight
         self._update_count = 0
 
     def dodge_mask(self, state, obstacle):

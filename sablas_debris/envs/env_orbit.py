@@ -151,8 +151,12 @@ class OrbitEnv(object):
         # nominal: one Euler step, no disturbance
         state_nominal = (s + self.nominal_dynamics(s, u) * self.dt).astype(np.float32)
 
+        # move the debris (no-op here: static field; overridden by MovingDebrisOrbitEnv)
+        obstacle_now = self.obstacle.copy()
+        self._advance_obstacles()
+
         # interpolated minimum separation to every obstacle (not only the k observed)
-        rel_now = (self.obstacle - s[None, :3]) * POS_SCALE
+        rel_now = (obstacle_now - s[None, :3]) * POS_SCALE
         rel_nxt = (self.obstacle - state[None, :3].astype(np.float64)) * POS_SCALE
         self.min_sep_m = min(self.min_sep_m, float(E.segment_min_dist(rel_now, rel_nxt).min()))
 
@@ -203,12 +207,20 @@ class OrbitEnv(object):
 
     # ------------------------------------------------------------ observations
     def get_obstacle(self, state):
-        """k nearest debris as (k_obstacle, n_state): position, zero velocity."""
+        """k nearest debris as (k_obstacle, n_state): position, velocity (zero for the static field)."""
         dist = np.linalg.norm(self.obstacle - state[:3], axis=1)
         idx = np.argsort(dist)[:self.k_obstacle]
         obstacle = np.concatenate(
-            [self.obstacle[idx], np.zeros((self.k_obstacle, 3))], axis=1)
+            [self.obstacle[idx], self._obstacle_velocity()[idx]], axis=1)
         return obstacle.astype(np.float32)
+
+    def _obstacle_velocity(self):
+        """LVLH velocity of every debris piece, (total_obstacle, 3). Static field: zero."""
+        return np.zeros_like(self.obstacle)
+
+    def _advance_obstacles(self):
+        """Move the debris by one control period. Static field: nothing to do."""
+        pass
 
     def get_goal(self, state):
         return self.goal.copy()

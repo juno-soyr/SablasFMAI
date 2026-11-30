@@ -1,9 +1,9 @@
 """Train SABLAS on the orbit debris-field environment (envs/env_orbit.py).
 Same loop as scripts/train_drone.py; the nominal model is the analytical CW model of the env.
 
-    python scripts/train_debris.py [--steps 1000000] [--horizon 5] [--seed 0]
+    python scripts/train_debris.py [--steps 1000000] [--horizon 1] [--seed 0]
 
---horizon 1 runs the repo's one-step Trainer unchanged; --horizon K > 1 uses the chained K-step
+--horizon 1 (default) runs the repo's one-step Trainer unchanged; --horizon K > 1 uses the chained K-step
 loss of modules/trainer_multistep.py.
 """
 import os
@@ -14,6 +14,7 @@ import argparse
 import numpy as np
 import torch
 from envs.env_orbit import OrbitEnv, TIME_UNIT, VEL_SCALE
+from envs.env_orbit_moving import MovingDebrisOrbitEnv
 from modules import config
 from modules import utils
 from modules.dataset import Dataset
@@ -24,16 +25,24 @@ from envs import cw_env as E
 
 np.set_printoptions(4)
 
+# The evaluation scripts load the BEST weights; the latest ones are kept next to them.
+CBF_BEST, CTRL_BEST = './data/debris_cbf_weights.pth', './data/debris_controller_weights.pth'
+CBF_LAST, CTRL_LAST = './data/debris_cbf_weights_last.pth', './data/debris_controller_weights_last.pth'
+MIN_EPISODES = 5    # episodes a controller must have run before it can be scored
+
 
 def cpu_state_dict(model):
     """Weights as CPU tensors, so checkpoints load on any machine."""
     return {k_: v.detach().cpu() for k_, v in model.state_dict().items()}
 
 
-def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=5,
-         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, prior_weight=0.5,
-         eps_deriv=0.3, avoid_weight=1.0):
-    env = OrbitEnv(seed=seed)
+def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=1,
+         a_max=0.05, dang_deriv_weight=0.0, deriv_warmup=20, eps_deriv=0.3, moving=False):
+    env = MovingDebrisOrbitEnv(seed=seed) if moving else OrbitEnv(seed=seed)
+    if moving and horizon == 1:
+        print('WARNING: --moving with --horizon 1: the upstream one-step Trainer evaluates h_next against the '
+              'current debris positions (static assumption); use --horizon K > 1 to train on the real next '
+              'positions', flush=True)
     n_state, k, m, n_pos = env.n_state, env.k_obstacle, env.m_control, env.n_pos
     torch.manual_seed(seed); np.random.seed(seed)
 
@@ -41,7 +50,7 @@ def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=
     if use_cuda and not torch.cuda.is_available():
         sys.exit('--device cuda requested but torch cannot see a CUDA GPU (install a CUDA build of PyTorch)')
     gpu_id = 0 if use_cuda else -1
-    print('training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu',
+    print('debris:', 'moving' if moving else 'static', '| training on', 'cuda:0 (' + torch.cuda.get_device_name(0) + ')' if use_cuda else 'cpu',
           '| horizon', horizon, '| eps_action', eps_action, '| explore', explore_noise,
           '| a_max', a_max, '| dang_deriv_w', dang_deriv_weight, '| deriv_warmup', deriv_warmup, flush=True)
 
@@ -69,8 +78,7 @@ def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=
         a_max_scaled = a_max * TIME_UNIT / VEL_SCALE
         trainer = MultiStepTrainer(nn_controller, cbf, dataset, nominal_dyn_torch,
                                    a_max=a_max_scaled, dang_deriv_weight=dang_deriv_weight,
-                                   deriv_warmup=deriv_warmup, prior_weight=prior_weight,
-                                   avoid_weight=avoid_weight, **trainer_args)
+                                   deriv_warmup=deriv_warmup, **trainer_args)
     win = {key: [] for key in ('state', 'obstacle', 'u_nominal', 'state_error')}   # last `horizon` steps
 
     state, obstacle, goal = env.reset()
@@ -78,6 +86,27 @@ def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=
 
     safety_rate, collision_rate = 0.0, float('nan')
     os.makedirs('./data', exist_ok=True)
+
+    # Best checkpoint. Each controller is scored on the episodes it ran before the next update
+    # (exploration noise included): the fraction that reached the goal without a collision,
+    # ties broken by fewer collisions. An episode spanning an update counts for the newer one.
+    policy_ckpt = (cpu_state_dict(cbf), cpu_state_dict(nn_controller))   # weights the actor runs
+    ep = {'n': 0, 'ok': 0, 'col': 0, 'from': 0}    # 'from': update step that produced the controller
+    best = {'score': None, 'step': None}
+
+    def score_and_keep():
+        """Score the controller in policy_ckpt; save it as the best if it beats the previous best."""
+        if ep['n'] < MIN_EPISODES:
+            return ' | previous controller: only {} episodes, not scored'.format(ep['n'])
+        score = (ep['ok'] / ep['n'], -ep['col'] / ep['n'])
+        tag = ''
+        if best['score'] is None or score > best['score']:
+            best['score'], best['step'] = score, ep['from']
+            torch.save(policy_ckpt[0], CBF_BEST)
+            torch.save(policy_ckpt[1], CTRL_BEST)
+            tag = ', new best (saved)'
+        return ' | previous controller: {}/{} episodes reached the goal safely, {} collided{}'.format(
+            ep['ok'], ep['n'], ep['col'], tag)
 
     for i in range(steps):
         u_nominal = env.nominal_controller(state, goal)
@@ -90,7 +119,7 @@ def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=
         u = np.clip(u + explore_noise * np.random.standard_normal(u.shape), -1.0, 1.0)   # exploration; env clips too
         state_next, state_nominal_next, obstacle_next, goal_next, done = env.step(u)
 
-        # obstacle_next: the k nearest debris seen from state_next (positions are static)
+        # obstacle_next: the k nearest debris seen from state_next, at their next positions
         if horizon == 1:
             dataset.add_data(state, obstacle, u_nominal, state_next, state_error, obstacle_next)
         else:
@@ -113,23 +142,39 @@ def main(steps, seed, device='auto', eps_action=0.2, explore_noise=0.1, horizon=
         else:
             ready = dataset.ready()
         if np.mod(i, config.POLICY_UPDATE_INTERVAL) == 0 and i > 0 and ready:
+            best_msg = score_and_keep()
             # upstream's eps_action = 0.2 caps the residual at ~0.01 m/s^2 here, far too little to dodge
             ret = trainer.train_cbf_and_controller(eps_action=eps_action, eps_deriv=eps_deriv)
             loss_np, acc_np = ret[0], ret[1]
             deriv_scale_str = ' deriv_scale: {:.2f},'.format(ret[2]) if len(ret) > 2 else ''
             print('step: {}, train h and u, loss: {:.3f},{} safety rate: {:.3f}, '
-                  'episode collision rate: {:.3f}, acc: {}'.format(
-                      i, loss_np, deriv_scale_str, safety_rate, collision_rate, acc_np), flush=True)
-            actor.load_state_dict(cpu_state_dict(nn_controller))      # refresh the data-collection copy
-            torch.save(cpu_state_dict(cbf), './data/debris_cbf_weights.pth')
-            torch.save(cpu_state_dict(nn_controller), './data/debris_controller_weights.pth')
+                  'episode collision rate: {:.3f}, acc: {}{}'.format(
+                      i, loss_np, deriv_scale_str, safety_rate, collision_rate, acc_np, best_msg), flush=True)
+            policy_ckpt = (cpu_state_dict(cbf), cpu_state_dict(nn_controller))
+            actor.load_state_dict(policy_ckpt[1])                     # refresh the data-collection copy
+            torch.save(policy_ckpt[0], CBF_LAST)
+            torch.save(policy_ckpt[1], CTRL_LAST)
+            ep = {'n': 0, 'ok': 0, 'col': 0, 'from': i}
 
         if done:
             collided = float(env.min_sep_m < E.D_SAFE)          # interpolated minimum distance
             collision_rate = collided if np.isnan(collision_rate) else collision_rate * 0.98 + collided * 0.02
+            reached = np.linalg.norm(state[:3] - goal[:3]) < env.goal_tol
+            ep['n'] += 1
+            ep['col'] += int(collided)
+            ep['ok'] += int(reached and not collided)
             state, obstacle, goal = env.reset()
             state_error = np.zeros((n_state,), dtype=np.float32)
             win = {key: [] for key in win}
+
+    # score the controller of the last update too
+    print('end of training' + score_and_keep(), flush=True)
+    if best['score'] is None:
+        print('no controller ran {} episodes: no best weights saved; the latest are in {} and {}'.format(
+            MIN_EPISODES, CBF_LAST, CTRL_LAST), flush=True)
+    else:
+        print('best weights: controller from the update at step {} (0 = untrained) ({:.0%} of its episodes reached the goal safely), '
+              'saved as {} and {}'.format(best['step'], best['score'][0], CBF_BEST, CTRL_BEST), flush=True)
 
 
 if __name__ == '__main__':
@@ -138,27 +183,23 @@ if __name__ == '__main__':
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='auto', choices=['auto', 'cpu', 'cuda'],
                     help='network updates on the GPU if available (auto), or force cpu / cuda')
-    ap.add_argument('--horizon', type=int, default=5,
+    ap.add_argument('--horizon', type=int, default=1,
                     help='transitions per training window; 1 = the repo\'s one-step loss')
     ap.add_argument('--eps-action', type=float, default=1.0,
                     help='free residual size in units of u_max (upstream drone: 0.2; 1.0 = full thrust)')
     ap.add_argument('--explore-noise', type=float, default=0.1,
                     help='std of noise added to the command while collecting data (0 = upstream)')
     ap.add_argument('--a-max', type=float, default=0.05,
-                    help='max thrust in m/s² for the dodgeability filter (0 = enforce everywhere)')
+                    help='(--horizon > 1 only) max thrust in m/s² for the analytic barrier and dodgeability filter')
     ap.add_argument('--dang-deriv-weight', type=float, default=0.0,
-                    help='weight on derivative loss inside the keep-out zone (0 = drop it, 1 = upstream)')
+                    help='(--horizon > 1 only) weight on derivative loss inside the keep-out zone (0 = drop it, 1 = upstream)')
     ap.add_argument('--deriv-warmup', type=int, default=20,
-                    help='training updates before derivative losses reach full weight')
-    ap.add_argument('--prior-weight', type=float, default=0.5,
-                    help='weight on distance prior (eps*tanh(alpha*(d-dang_dist))); 0 = off')
+                    help='(--horizon > 1 only) training updates before derivative losses reach full weight')
+    ap.add_argument('--moving', action='store_true',
+                    help='moving debris (envs/env_orbit_moving.py) instead of the static field')
     ap.add_argument('--eps-deriv', type=float, default=0.3,
                     help='minimum dodgeability-derivative margin (analytic CBF scale: safe~1.25, '
                          'mid~0–1.25); 0.3 creates violations in mid zone for 5–10 m/s closing')
-    ap.add_argument('--avoid-weight', type=float, default=1.0,
-                    help='weight on direct trajectory avoidance loss (relu(safe_dist - dist(xbar, obs))); '
-                         '0 = off.  Much stronger controller gradient than the CBF derivative path.')
     a = ap.parse_args()
     main(a.steps, a.seed, a.device, a.eps_action, a.explore_noise, a.horizon,
-         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.prior_weight, a.eps_deriv,
-         a.avoid_weight)
+         a.a_max, a.dang_deriv_weight, a.deriv_warmup, a.eps_deriv, a.moving)
