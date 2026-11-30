@@ -110,10 +110,9 @@ class OrbitEnv(object):
 
         self.noise = self._sample_noise()
         self.min_sep_m = np.inf
-        # ECI hidden state — populated by reset() when model_error=True
+        # ECI hidden state of the spacecraft and reference orbit, set by _init_eci_states()
         self._ref_eci = None
         self._sc_eci  = None
-        self._deb_eci = None
 
     # ------------------------------------------------------------ episodes
     def _sample_free_point(self):
@@ -125,12 +124,6 @@ class OrbitEnv(object):
                 return p
 
     def reset(self):
-        if self.model_error:
-            # Sample a fresh random reference orbit for each episode
-            R, T = E._random_frame(1, self.rng)
-            vc = np.sqrt(E.MU / E.A_REF)
-            self._ref_eci = np.concatenate([R[0] * E.A_REF, T[0] * vc])  # (6,) physical ECI
-
         h = self.env_size / 2
         self.obstacle = self.rng.uniform(-h, h, size=(self.total_obstacle, 3))
         start = self._sample_free_point()
@@ -154,7 +147,7 @@ class OrbitEnv(object):
 
         if self.model_error:
             # real: ECI propagation (J2 + thruster efficiency/misalignment/noise)
-            state = self._eci_step(u)         # also updates self.obstacle from ECI
+            state = self._eci_step(u)
         else:
             # real: RK4 of the CW dynamics plus the piecewise-constant disturbance
             noise = self.get_noise()
@@ -168,10 +161,12 @@ class OrbitEnv(object):
                 k4 = f(state + h * k3)
                 state = state + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
             state = state.astype(np.float32)
-            self._advance_obstacles()
 
         # nominal: one Euler step, no disturbance
         state_nominal = (s + self.nominal_dynamics(s, u) * self.dt).astype(np.float32)
+
+        # debris are observed, not controlled: static here, natural motion in MovingDebrisOrbitEnv
+        self._advance_obstacles()
 
         # interpolated minimum separation to every obstacle (not only the k observed)
         rel_now = (obstacle_now - s[None, :3]) * POS_SCALE
@@ -188,21 +183,17 @@ class OrbitEnv(object):
 
     # ------------------------------------------------------------ ECI black-box helpers
     def _init_eci_states(self):
-        """Convert current scaled LVLH state and obstacle positions to ECI."""
-        ref_b = self._ref_eci[np.newaxis]                              # (1, 6)
+        """Sample a random circular reference orbit and place the spacecraft in ECI at self.state."""
+        R, T = E._random_frame(1, self.rng)
+        vc = np.sqrt(E.MU / E.A_REF)
+        self._ref_eci = np.concatenate([R[0] * E.A_REF, T[0] * vc])   # (6,) physical ECI
 
         sc_phys = (self.state.astype(np.float64) * SCALE)[np.newaxis, np.newaxis]  # (1,1,6)
-        self._sc_eci = E.from_lvlh(ref_b, sc_phys)[0, 0]              # (6,)
-
-        deb_phys = np.concatenate([
-            self.obstacle.astype(np.float64) * POS_SCALE,
-            np.zeros((self.total_obstacle, 3))
-        ], axis=1)[np.newaxis]                                         # (1, N, 6)
-        self._deb_eci = E.from_lvlh(ref_b, deb_phys)[0]               # (N, 6)
+        self._sc_eci = E.from_lvlh(self._ref_eci[np.newaxis], sc_phys)[0, 0]       # (6,)
 
     def _eci_step(self, u):
-        """Propagate the ECI system one control period.
-        Updates _sc_eci, _ref_eci, _deb_eci and self.obstacle; returns new scaled LVLH state."""
+        """Propagate the spacecraft and reference orbit in ECI over one control period;
+        returns the new scaled LVLH state."""
         ref_b = self._ref_eci[np.newaxis]        # (1, 6)
         C, _ = E.lvlh(ref_b)                     # C: (1, 3, 3)
 
@@ -214,16 +205,9 @@ class OrbitEnv(object):
 
         self._sc_eci  = E.propagate(self._sc_eci[np.newaxis],  E.DT, a_eci[np.newaxis])[0]
         self._ref_eci = E.propagate(self._ref_eci[np.newaxis], E.DT)[0]
-        self._deb_eci = E.propagate(self._deb_eci, E.DT)                # (N, 6)
 
-        ref_new_b = self._ref_eci[np.newaxis]
-        sc_lvlh = E.to_lvlh(ref_new_b, self._sc_eci[np.newaxis, np.newaxis])[0, 0]  # (6,) physical
-        state = (sc_lvlh / SCALE).astype(np.float32)
-
-        deb_lvlh = E.to_lvlh(ref_new_b, self._deb_eci[np.newaxis])[0]  # (N, 6) physical
-        self.obstacle = (deb_lvlh[:, :3] / POS_SCALE).astype(np.float32)
-
-        return state
+        sc_lvlh = E.to_lvlh(self._ref_eci[np.newaxis], self._sc_eci[np.newaxis, np.newaxis])[0, 0]
+        return (sc_lvlh / SCALE).astype(np.float32)
 
     # ------------------------------------------------------------ dynamics
     def uncertain_dynamics(self, state, u):

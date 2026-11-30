@@ -124,6 +124,8 @@ class MovingDebrisOrbitEnv(OrbitEnv):
         self.goal = goal_state.astype(np.float32)
         self.num_steps = 0
         self.min_sep_m = np.inf
+        if self.model_error:
+            self._init_eci_states()
         return self.state.copy(), self.get_obstacle(self.state), self.get_goal(self.state)
 
     # ------------------------------------------------------------ debris motion hooks
