@@ -1,19 +1,19 @@
-# Moving-obstacle patch for MIT-REALM/sablas (debris avoidance)
+# Orbit debris-field changes to MIT-REALM/sablas
 
 Base: upstream commit 2ba1c5c (2021-09-17). Everything not listed here is unchanged.
 
-## Modified (moving obstacles)
-- `modules/dataset.py`: stores `obstacle_next` with every sample; `add_data(..., obstacle_next=None)`
-  (None = static obstacles, the old behaviour); `sample_data` returns a 6th array `o_next`.
-- `modules/trainer.py`: unpacks `obstacle_next` and evaluates the next-step barrier as
-  `cbf(state_next[_with_grad], obstacle_next)` in `train_cbf`, `train_controller`, `train_cbf_and_controller`.
-  Losses, optimisers and constants are untouched.
+## Modified
+- `modules/dataset.py`: `add_data(..., obstacle_next=None)` also stores the next obstacles
+  (None = same as `obstacle`); `sample_data` still returns the upstream 5 arrays.
+- `modules/trainer.py` and `modules/network.py`: identical to upstream.
 
 ## Added
-- `envs/cw_env.py`: numpy simulator (two-body + J2 ECI propagation, imperfect thruster, moving debris).
-- `envs/env_debris.py`: wraps it in the repo's env interface, in scaled units
-  (positions / 1 km, velocities / 10 m/s, time unit 100 s so dt = 0.1, control normalised by u_max).
-  Keep-out `dang_dist` = 2.5, `safe_dist` = 5.0 in these units.
+- `envs/cw_env.py`: orbital constants and CW matrix used by the orbit env (also contains the
+  earlier ECI/J2 moving-debris simulator, no longer used by any env).
+- `envs/env_orbit.py`: go-to-goal through a static debris field with CW dynamics, the orbital
+  analogue of `env_drone.Drone`, in scaled units (positions / 1 km, velocities / 10 m/s, time unit
+  100 s so dt = 0.1, control normalised by u_max). Keep-out `dang_dist` = 2.5, `safe_dist` = 5.0.
+  The nominal model given to the trainer is the analytical CW model (`nominal_dynamics_torch`).
 - `scripts/train_debris.py`, `scripts/test_debris.py`.
 
 ## Run (from the repo root; needs torch)

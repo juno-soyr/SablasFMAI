@@ -8,13 +8,13 @@ sys.path.insert(1, os.path.abspath('.'))
 
 import numpy as np
 import torch
-from envs.env_debris import Debris, B_S, TIME_UNIT, VEL_SCALE
+from envs.env_orbit import OrbitEnv, B_S, TIME_UNIT, VEL_SCALE
 from envs import cw_env as E
 from modules.network import CBF, NNController
 from modules.trainer_multistep import WindowDataset, MultiStepTrainer
 
 K = 3
-env = Debris(seed=0)
+env = OrbitEnv(seed=0)
 n, k, m = env.n_state, env.k_obstacle, env.m_control
 cbf, ctrl = CBF(n, k, m), NNController(n, k, m)
 ds = WindowDataset(n, k, m, env.n_pos, safe_dist=env.safe_dist, dang_dist=env.dang_dist)

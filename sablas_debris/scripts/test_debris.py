@@ -1,4 +1,4 @@
-"""Compare the trained SABLAS controller with the nominal slot-holding controller on
+"""Compare the trained SABLAS controller with the nominal go-to-goal controller on
 held-out episodes (collision = interpolated minimum separation < D_SAFE).
 
     python scripts/test_debris.py [--episodes 200] [--seed 99]
@@ -10,7 +10,7 @@ sys.path.insert(1, os.path.abspath('.'))
 import argparse
 import numpy as np
 import torch
-from envs.env_debris import Debris
+from envs.env_orbit import OrbitEnv
 from modules.network import NNController
 from envs import cw_env as E
 
@@ -45,10 +45,10 @@ if __name__ == '__main__':
     ap.add_argument('--weights', default='./data/debris_controller_weights.pth')
     a = ap.parse_args()
 
-    ctrl = NNController(n_state=6, k_obstacle=Debris.k_obstacle, m_control=3)
+    ctrl = NNController(n_state=6, k_obstacle=OrbitEnv().k_obstacle, m_control=3)
     ctrl.load_state_dict(torch.load(a.weights, map_location='cpu'))
     ctrl.eval()
     for name, c in (('nominal', None), ('SABLAS', ctrl)):
-        ms = run(Debris(seed=a.seed), c, a.episodes)            # same seed -> same episodes
+        ms = run(OrbitEnv(seed=a.seed), c, a.episodes)            # same seed -> same episodes
         print('{:8s} collisions {:5.1f}%   median min sep {:7.0f} m   5th pct {:7.0f} m'.format(
             name, 100 * np.mean(ms < E.D_SAFE), np.median(ms), np.percentile(ms, 5)))

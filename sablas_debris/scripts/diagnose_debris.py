@@ -11,10 +11,10 @@ sys.path.insert(1, os.path.abspath('.'))
 
 import numpy as np
 import torch
-from envs.env_debris import Debris
+from envs.env_orbit import OrbitEnv
 from modules.network import CBF, NNController
 
-env = Debris(seed=123)
+env = OrbitEnv(seed=123)
 k = env.k_obstacle
 cbf = CBF(n_state=6, k_obstacle=k, m_control=3)
 ctrl = NNController(n_state=6, k_obstacle=k, m_control=3)

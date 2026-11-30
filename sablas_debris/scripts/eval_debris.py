@@ -8,11 +8,10 @@ runs N episodes, and prints the collision rate and mean minimum separation.
 With --plot the script also saves ./data/trajectory_plot.png showing the last
 episode's trajectory against the nominal reference and obstacles.
 
-Nominal reference shown in the plot:
-  orbit  — the closed CW ellipse the spacecraft would trace with zero thrust;
-            computed analytically from x0 = initial radial position.
-  debris — the slot-holding trajectory obtained by re-running the same episode
-            with the nominal controller only (SABLAS disabled).
+Nominal reference shown in the plot: the go-to-goal trajectory of the nominal
+controller alone, from the same start and goal (SABLAS disabled).  Four panels:
+overview zoomed to the debris the path comes near, close-up of the avoidance
+manoeuvre, min-sep / thrust vs time, displacement from nominal vs time.
 """
 import os, sys
 sys.path.insert(1, os.path.abspath('.'))
@@ -20,222 +19,163 @@ sys.path.insert(1, os.path.abspath('.'))
 import argparse
 import numpy as np
 import torch
-from envs.env_debris import Debris, POS_SCALE
 from envs.env_orbit import OrbitEnv
 from envs import cw_env as E
-from modules.network import CBF, NNController, NNDynamics
+from modules.network import CBF, NNController
 
 
 # ------------------------------------------------------------------ plotting
 
-def _plot_orbit(states, obs_hist, u_hist, dang_km, safe_km, out_path):
-    """Trajectory plot for the orbit environment — four panels.
+def _plot_orbit(states, nom_states, goal, obstacles, u_hist, dang_km, safe_km, out_path):
+    """Trajectory plot for the orbit environment — four panels (go-to-goal version).
 
-    Panel 1 (top-left)   — min-sep heat-map: SABLAS path green→red by proximity.
-    Panel 2 (top-right)  — displacement view: path coloured by distance from the
-        nominal ellipse; arrows mark the three moments of largest deviation.
-    Panel 3 (bot-left)   — min separation and thrust vs time.
-    Panel 4 (bot-right)  — displacement from nominal vs time; peak steps marked.
+    Panel 1 (top-left)  — min-sep heat-map, zoomed to the debris the path interacts with
+        (SABLAS and nominal paths, start, goal).  x-y projection.
+    Panel 2 (top-right) — close-up of the avoidance manoeuvre: the steps where the
+        spacecraft is inside the safe radius of a debris piece.  Debris is drawn as its
+        cross-section at the spacecraft's z at closest approach; path coloured by
+        displacement from the nominal trajectory, arrows mark the largest deviations.
+    Panel 3 (bot-left)  — min separation and thrust vs time, avoidance window shaded.
+    Panel 4 (bot-right) — displacement from nominal vs time, avoidance window shaded.
     """
     import matplotlib.pyplot as plt
     import matplotlib.patches as mpatches
-    from envs.env_orbit import N_S as _N_S
 
-    pos  = states[:, :3]                          # (T+1, 3) scaled km
-    obs0 = obs_hist[0, :, :3]                     # (k, 3) — static
-    dt   = 0.1                                    # E.DT / TIME_UNIT
+    pos, nom_pos = states[:, :3], nom_states[:, :3]
+    obs = obstacles[:, :3]
+    seps_all = np.linalg.norm(obs[None, :, :] - pos[:, None, :], axis=-1)   # (T+1, N)
+    seps_km = seps_all.min(axis=-1)
+    disp = np.linalg.norm(pos - nom_pos, axis=1)
+    t_steps = np.arange(len(pos))
 
-    # per-step minimum separation to nearest obstacle (km)
-    rel     = obs_hist[:, :, :3] - pos[:, None, :]
-    seps_km = np.linalg.norm(rel, axis=-1).min(axis=-1)   # (T+1,)
+    # avoidance window: contiguous steps around closest approach inside the safe radius
+    i_ca = int(np.argmin(seps_km))
+    lo = hi = i_ca
+    while lo > 0 and seps_km[lo - 1] < safe_km:
+        lo -= 1
+    while hi < len(pos) - 1 and seps_km[hi + 1] < safe_km:
+        hi += 1
+    has_window = seps_km[i_ca] < safe_km
 
-    # nominal CW ellipse (analytic: zero thrust from initial state)
-    x0    = states[0, 0]
-    theta = np.linspace(0, 2 * np.pi, 600)
-    nom_x = x0 * np.cos(theta)
-    nom_y = -2 * x0 * np.sin(theta)
+    def _peaks(idx_pool, n=3, gap=10):
+        out = []
+        for idx in idx_pool[np.argsort(disp[idx_pool])[::-1]]:
+            if all(abs(idx - p) > gap for p in out):
+                out.append(int(idx))
+            if len(out) == n:
+                break
+        return out
+    peak_colors = ['#e63946', '#f4a261', '#2a9d8f']
+    win_idx = np.arange(lo, hi + 1)
+    peaks_win = _peaks(win_idx)
+    peaks_all = _peaks(t_steps)
 
-    # nominal position at each actual time step
-    t_steps  = np.arange(len(pos))
-    nom_step = np.column_stack([
-        x0 * np.cos(_N_S * t_steps * dt),
-        -2 * x0 * np.sin(_N_S * t_steps * dt),
-        np.zeros(len(pos)),
-    ])
+    def _limits(pts, margin, min_half):
+        c = 0.5 * (pts.min(axis=0) + pts.max(axis=0))
+        half = max(0.5 * (pts.max(axis=0) - pts.min(axis=0)).max() + margin, min_half)
+        return (c[0] - half, c[0] + half), (c[1] - half, c[1] + half)
 
-    # displacement from nominal ellipse at each step (km)
-    disp = np.linalg.norm(pos - nom_step, axis=1)   # (T+1,)
-
-    # top-3 peak-displacement steps (must be separated by at least 10 steps)
-    peaks = []
-    remaining = np.argsort(disp)[::-1]
-    for idx in remaining:
-        if all(abs(idx - p) > 10 for p in peaks):
-            peaks.append(idx)
-        if len(peaks) == 3:
-            break
-
-    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
-    ax1, ax2, ax3, ax4 = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
-
-    def _add_obstacles(ax):
-        for op in obs0:
-            ax.add_patch(mpatches.Circle((op[0], op[1]), dang_km,
-                                         color='red', alpha=0.18, zorder=1))
-            ax.add_patch(mpatches.Circle((op[0], op[1]), dang_km,
-                                         color='red', fill=False, lw=1.5,
-                                         alpha=0.8, zorder=2))
-            ax.add_patch(mpatches.Circle((op[0], op[1]), safe_km,
-                                         color='orange', fill=False, lw=1,
-                                         ls='--', alpha=0.5, zorder=2))
+    def _debris(ax, xlim, ylim, z_slice=None):
+        for op in obs:
+            r_d, r_s = dang_km, safe_km
+            if z_slice is not None:            # cross-section of the spheres at z_slice
+                dz = abs(op[2] - z_slice)
+                if dz >= r_s:
+                    continue
+                r_s = np.sqrt(r_s**2 - dz**2)
+                r_d = np.sqrt(max(dang_km**2 - dz**2, 0.0))
+            if not (xlim[0] - r_s < op[0] < xlim[1] + r_s and ylim[0] - r_s < op[1] < ylim[1] + r_s):
+                continue
+            if r_d > 0:
+                ax.add_patch(mpatches.Circle((op[0], op[1]), r_d, color='red', alpha=0.18, zorder=1))
+                ax.add_patch(mpatches.Circle((op[0], op[1]), r_d, color='red', fill=False,
+                                             lw=1.5, alpha=0.8, zorder=2))
+            ax.add_patch(mpatches.Circle((op[0], op[1]), r_s, color='orange', fill=False,
+                                         lw=1, ls='--', alpha=0.5, zorder=2))
             ax.plot(op[0], op[1], 'rx', ms=8, zorder=3)
 
-    # ── Panel 1: min-sep heat-map ──────────────────────────────────────
-    _add_obstacles(ax1)
-    ax1.plot(nom_x, nom_y, 'k--', lw=1.0, alpha=0.5, label='Nominal orbit', zorder=2)
-    seps_clipped = np.clip(seps_km[:-1], 0, safe_km)
-    sc1 = ax1.scatter(pos[:-1, 0], pos[:-1, 1], c=seps_clipped,
-                      cmap='RdYlGn', vmin=0, vmax=safe_km, s=5, zorder=4)
-    plt.colorbar(sc1, ax=ax1, label='Min sep (km)')
-    ax1.plot(pos[0, 0], pos[0, 1], 'go', ms=8, zorder=5, label='Start')
-    ax1.set_xlabel('Radial x (km)'); ax1.set_ylabel('Along-track y (km)')
-    ax1.set_aspect('equal'); ax1.legend(fontsize=8)
-    ax1.set_title('Trajectory (coloured by min separation)')
-    ax1.grid(True, alpha=0.3)
+    fig, axes = plt.subplots(2, 2, figsize=(15, 11))
+    ax1, ax2, ax3, ax4 = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
 
-    # ── Panel 2: displacement from nominal ────────────────────────────
-    _add_obstacles(ax2)
-    ax2.plot(nom_x, nom_y, 'k--', lw=1.5, alpha=0.6, label='Nominal orbit', zorder=2)
-    sc2 = ax2.scatter(pos[:, 0], pos[:, 1], c=disp,
-                      cmap='plasma', vmin=0, vmax=disp.max(), s=5, zorder=4)
-    plt.colorbar(sc2, ax=ax2, label='Displacement from nominal (km)')
-    ax2.plot(pos[0, 0], pos[0, 1], 'go', ms=8, zorder=5, label='Start')
-    # arrows: nominal point → actual position at the three peak-deviation steps
-    peak_colors = ['#e63946', '#f4a261', '#2a9d8f']
-    for rank, (idx, col) in enumerate(zip(peaks, peak_colors)):
-        ax2.annotate('',
-            xy=(pos[idx, 0], pos[idx, 1]),
-            xytext=(nom_step[idx, 0], nom_step[idx, 1]),
-            arrowprops=dict(arrowstyle='->', color=col, lw=2.0))
-        ax2.plot(pos[idx, 0], pos[idx, 1], 'o', color=col, ms=8, zorder=6,
-                 label=f'Peak {rank+1} (step {idx}, {disp[idx]:.2f} km)')
-        ax2.plot(nom_step[idx, 0], nom_step[idx, 1], '+', color=col,
-                 ms=10, mew=2, zorder=6)
-    ax2.set_xlabel('Radial x (km)'); ax2.set_ylabel('Along-track y (km)')
-    ax2.set_aspect('equal'); ax2.legend(fontsize=7)
-    ax2.set_title('Displacement from nominal (arrows = peak deviations)')
-    ax2.grid(True, alpha=0.3)
+    # ── Panel 1: zoomed overview (debris the path comes near) ─────────
+    near = seps_km < 2 * safe_km
+    focus = np.vstack([nom_pos[:, :2], goal[None, :2], pos[near, :2], pos[:1, :2]])
+    xl, yl = _limits(focus, safe_km, 2 * safe_km)
+    _debris(ax1, xl, yl)
+    ax1.plot(nom_pos[:, 0], nom_pos[:, 1], 'k--', lw=1.2, alpha=0.6, label='Nominal (go-to-goal)', zorder=3)
+    sc1 = ax1.scatter(pos[:, 0], pos[:, 1], c=np.clip(seps_km, 0, safe_km),
+                      cmap='RdYlGn', vmin=0, vmax=safe_km, s=6, zorder=4)
+    plt.colorbar(sc1, ax=ax1, label='Min sep (km)')
+    if has_window:
+        wx, wy = _limits(np.vstack([pos[win_idx, :2], nom_pos[win_idx, :2]]), dang_km, safe_km)
+        ax1.add_patch(mpatches.Rectangle((wx[0], wy[0]), wx[1] - wx[0], wy[1] - wy[0], fill=False,
+                                         ec='blue', lw=1.2, ls=':', zorder=5, label='Avoidance close-up'))
+    ax1.plot(pos[0, 0], pos[0, 1], 'go', ms=8, zorder=5, label='Start')
+    ax1.plot(goal[0], goal[1], 'k*', ms=14, zorder=5, label='Goal')
+    ax1.set_xlim(xl); ax1.set_ylim(yl); ax1.set_aspect('equal')
+    ax1.set_xlabel('Radial x (km)'); ax1.set_ylabel('Along-track y (km)')
+    ax1.set_title('Trajectory near debris (x-y projection, coloured by min sep)')
+    ax1.legend(fontsize=8, loc='best'); ax1.grid(True, alpha=0.3)
+
+    # ── Panel 2: avoidance close-up ──────────────────────────────────
+    if has_window:
+        wx, wy = _limits(np.vstack([pos[win_idx, :2], nom_pos[win_idx, :2]]), dang_km, safe_km)
+        z_ca = pos[i_ca, 2]
+        _debris(ax2, wx, wy, z_slice=z_ca)
+        ax2.plot(nom_pos[:, 0], nom_pos[:, 1], 'k--', lw=1.5, alpha=0.6, label='Nominal', zorder=3)
+        sc2 = ax2.scatter(pos[:, 0], pos[:, 1], c=disp, cmap='plasma',
+                          vmin=0, vmax=max(disp[win_idx].max(), 1e-6), s=10, zorder=4)
+        plt.colorbar(sc2, ax=ax2, label='Displacement from nominal (km)')
+        ax2.plot(pos[i_ca, 0], pos[i_ca, 1], 'o', mfc='none', mec='blue', ms=14, mew=2, zorder=6,
+                 label=f'Closest approach (step {i_ca}, {seps_km[i_ca]:.2f} km)')
+        for rank, (idx, col) in enumerate(zip(peaks_win, peak_colors)):
+            ax2.annotate('', xy=(pos[idx, 0], pos[idx, 1]), xytext=(nom_pos[idx, 0], nom_pos[idx, 1]),
+                         arrowprops=dict(arrowstyle='->', color=col, lw=2.0))
+            ax2.plot(pos[idx, 0], pos[idx, 1], 'o', color=col, ms=8, zorder=6,
+                     label=f'Peak {rank+1} (step {idx}, {disp[idx]:.2f} km)')
+            ax2.plot(nom_pos[idx, 0], nom_pos[idx, 1], '+', color=col, ms=10, mew=2, zorder=6)
+        ax2.set_xlim(wx); ax2.set_ylim(wy); ax2.set_aspect('equal')
+        ax2.set_title(f'Avoidance close-up, steps {lo}-{hi} (debris sliced at z = {z_ca:.1f} km)')
+        ax2.legend(fontsize=7, loc='best')
+    else:
+        ax2.text(0.5, 0.5, f'No debris within safe radius ({safe_km:.1f} km)\n'
+                 f'closest approach {seps_km[i_ca]:.2f} km at step {i_ca}',
+                 ha='center', va='center', transform=ax2.transAxes)
+        ax2.set_title('Avoidance close-up')
+    ax2.set_xlabel('Radial x (km)'); ax2.set_ylabel('Along-track y (km)'); ax2.grid(True, alpha=0.3)
 
     # ── Panel 3: min-sep + thrust timeline ────────────────────────────
-    steps = np.arange(len(seps_km))
-    ax3.plot(steps, seps_km, 'b-', lw=1.5, label='Min separation')
-    ax3.axhline(dang_km, color='red',    ls='--', lw=1.2, label=f'Danger {dang_km:.1f} km')
+    ax3.plot(t_steps, seps_km, 'b-', lw=1.5, label='Min separation')
+    ax3.axhline(dang_km, color='red', ls='--', lw=1.2, label=f'Danger {dang_km:.1f} km')
     ax3.axhline(safe_km, color='orange', ls='--', lw=1.2, label=f'Safe {safe_km:.1f} km')
-    ax3.fill_between(steps, 0, dang_km, color='red', alpha=0.10)
-    if u_hist is not None:
-        thrust = np.linalg.norm(u_hist, axis=-1)
+    ax3.fill_between(t_steps, 0, dang_km, color='red', alpha=0.10)
+    if u_hist is not None and len(u_hist):
         ax3b = ax3.twinx()
-        ax3b.bar(np.arange(len(thrust)), thrust, color='purple', alpha=0.25, width=1.0)
-        ax3b.set_ylabel('Thrust magnitude', color='purple', fontsize=8)
+        ax3b.bar(np.arange(len(u_hist)), np.linalg.norm(u_hist, axis=-1),
+                 color='purple', alpha=0.25, width=1.0)
+        ax3b.set_ylabel('Thrust magnitude (norm)', color='purple', fontsize=8)
         ax3b.tick_params(axis='y', labelcolor='purple')
     ax3.set_xlabel('Step'); ax3.set_ylabel('Min separation (km)')
     ax3.set_title('Min separation and thrust vs time')
-    ax3.legend(fontsize=8, loc='upper right')
-    ax3.set_ylim(bottom=0); ax3.grid(True, alpha=0.3)
+    ax3.set_ylim(0, max(3 * safe_km, 1.1 * seps_km[:max(hi, 1) + 1].max()))
 
     # ── Panel 4: displacement vs time ────────────────────────────────
     ax4.plot(t_steps, disp, color='steelblue', lw=1.5, label='Displacement from nominal')
     ax4.fill_between(t_steps, 0, disp, alpha=0.15, color='steelblue')
-    for rank, (idx, col) in enumerate(zip(peaks, peak_colors)):
+    for rank, (idx, col) in enumerate(zip(peaks_all, peak_colors)):
         ax4.axvline(idx, color=col, ls='--', lw=1.2)
         ax4.plot(idx, disp[idx], 'o', color=col, ms=8, zorder=5,
                  label=f'Peak {rank+1}: step {idx} ({disp[idx]:.2f} km)')
     ax4.set_xlabel('Step'); ax4.set_ylabel('Displacement (km)')
-    ax4.set_title('Displacement from nominal CW orbit over time')
-    ax4.legend(fontsize=8)
-    ax4.set_ylim(bottom=0); ax4.grid(True, alpha=0.3)
+    ax4.set_title('Displacement from nominal go-to-goal trajectory')
+    ax4.set_ylim(bottom=0)
+
+    for ax in (ax3, ax4):
+        if has_window:
+            ax.axvspan(lo, hi, color='blue', alpha=0.08, label='Avoidance window')
+        ax.legend(fontsize=8, loc='upper right'); ax.grid(True, alpha=0.3)
 
     fig.suptitle('Orbit env — SABLAS controller evaluation', fontsize=12)
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=150, bbox_inches='tight')
-    print(f'plot saved → {out_path}')
-    plt.show()
-
-
-def _plot_debris(states, nom_states, obs_hist, u_hist, dang_km, safe_km, out_path):
-    """Trajectory plot for the debris environment.
-
-    Left panel  — x-y (radial / along-track) plane:
-        • dashed black line     : nominal slot-holding trajectory
-        • solid blue line       : SABLAS controller trajectory
-        • red lines             : each debris piece trajectory (start marked ▲)
-        • black star            : slot / origin
-    Right panel — minimum separation to nearest debris piece vs time step.
-    """
-    import matplotlib.pyplot as plt
-    import matplotlib.patches as mpatches
-
-    pos = states[:, :3]
-    nom_pos = nom_states[:, :3]
-    k = obs_hist.shape[1]
-
-    # per-step minimum separation (km)
-    rel = obs_hist[:, :, :3] - pos[:, None, :]
-    seps_km = np.linalg.norm(rel, axis=-1).min(axis=-1)
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
-
-    # --- debris trajectories ---
-    colors = plt.cm.Reds(np.linspace(0.4, 0.9, k))
-    for j in range(k):
-        deb = obs_hist[:, j, :3]
-        ax1.plot(deb[:, 0], deb[:, 1], '-', color=colors[j], lw=1, alpha=0.7,
-                 label='Debris' if j == 0 else None)
-        ax1.plot(deb[0, 0], deb[0, 1], '^', color=colors[j], ms=6)
-        ax1.add_patch(mpatches.Circle((deb[0, 0], deb[0, 1]), dang_km,
-                                      color='red', fill=False, lw=0.8, alpha=0.3))
-
-    # --- slot ---
-    ax1.plot(0, 0, 'k*', ms=14, zorder=5, label='Slot (origin)')
-
-    # --- nominal trajectory ---
-    ax1.plot(nom_pos[:, 0], nom_pos[:, 1], 'k--', lw=1.2, alpha=0.6,
-             label='Nominal (slot-holding)')
-
-    # --- SABLAS trajectory, coloured by min-sep ---
-    seps_clipped = np.clip(seps_km[:-1], 0, safe_km)
-    sc = ax1.scatter(pos[:-1, 0], pos[:-1, 1], c=seps_clipped,
-                     cmap='RdYlGn', vmin=0, vmax=safe_km, s=6, zorder=4)
-    plt.colorbar(sc, ax=ax1, label='Min sep (km)')
-    ax1.plot(pos[0, 0], pos[0, 1], 'go', ms=8, zorder=5, label='Start')
-
-    ax1.set_xlabel('Radial x (km)')
-    ax1.set_ylabel('Along-track y (km)')
-    ax1.set_aspect('equal')
-    ax1.legend(fontsize=8, loc='upper right')
-    ax1.set_title('Debris env trajectory (x-y plane)')
-    ax1.grid(True, alpha=0.3)
-
-    # --- min-sep panel ---
-    ax2.plot(seps_km, 'b-', lw=1.5, label='Min separation')
-    ax2.axhline(dang_km, color='red', ls='--', lw=1.2, label=f'Dang dist {dang_km:.1f} km')
-    ax2.axhline(safe_km, color='orange', ls='--', lw=1.2, label=f'Safe dist {safe_km:.1f} km')
-    ax2.fill_between(range(len(seps_km)), 0, dang_km,
-                     color='red', alpha=0.07, label='Danger zone')
-    if u_hist is not None:
-        thrust = np.linalg.norm(u_hist, axis=-1)
-        ax2b = ax2.twinx()
-        ax2b.plot(thrust, color='purple', lw=0.8, alpha=0.5)
-        ax2b.set_ylabel('Thrust magnitude (norm)', color='purple', fontsize=8)
-        ax2b.tick_params(axis='y', labelcolor='purple')
-    ax2.set_xlabel('Step')
-    ax2.set_ylabel('Min separation (km)')
-    ax2.set_title('Min separation vs time')
-    ax2.legend(fontsize=8)
-    ax2.set_ylim(bottom=0)
-    ax2.grid(True, alpha=0.3)
-
-    fig.suptitle('Debris env — SABLAS controller evaluation', fontsize=11)
     plt.tight_layout()
     plt.savefig(out_path, dpi=150, bbox_inches='tight')
     print(f'plot saved → {out_path}')
@@ -245,8 +185,8 @@ def _plot_debris(states, nom_states, obs_hist, u_hist, dang_km, safe_km, out_pat
 # ------------------------------------------------------------------ main eval
 
 def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth',
-         cbf_path='./data/debris_cbf_weights.pth', env_name='debris', plot=False):
-    env = OrbitEnv(seed=seed) if env_name == 'orbit' else Debris(seed=seed)
+         cbf_path='./data/debris_cbf_weights.pth', plot=False):
+    env = OrbitEnv(seed=seed)
     n, k, m = env.n_state, env.k_obstacle, env.m_control
     dang_km = env.dang_dist   # already in scaled km
     safe_km = env.safe_dist
@@ -260,18 +200,6 @@ def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth'
         net.load_state_dict(torch.load(path, map_location='cpu'))
         net.eval()
         print(f'loaded {label} from {path}')
-
-    # orbit: load learned dynamics model for consistent state_error computation
-    dyn_model = None
-    if env_name == 'orbit':
-        dyn_path = './data/orbit_dynamics_weights.pth'
-        if os.path.exists(dyn_path):
-            dyn_model = NNDynamics(n_state=n, m_control=m)
-            dyn_model.load_state_dict(torch.load(dyn_path, map_location='cpu'))
-            dyn_model.eval()
-            print(f'loaded dynamics model from {dyn_path}')
-        else:
-            print('orbit_dynamics_weights.pth not found — using Euler CW fallback for state_error')
 
     collisions = 0
     min_seps = []
@@ -299,15 +227,7 @@ def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth'
                     torch.from_numpy(u_nom.reshape(1, m).astype(np.float32)),
                     torch.from_numpy(state_error.reshape(1, n).astype(np.float32)),
                 ).numpy().squeeze()
-            state_next, state_nominal_next_euler, obstacle, goal, done = env.step(u)
-            if dyn_model is not None:
-                with torch.no_grad():
-                    s_t = torch.from_numpy(state.reshape(1, n).astype(np.float32))
-                    u_t = torch.from_numpy(u.reshape(1, m).astype(np.float32))
-                    ds_pred = dyn_model(s_t, u_t).numpy().squeeze()
-                state_nominal_next = state + env.dt * ds_pred
-            else:
-                state_nominal_next = state_nominal_next_euler
+            state_next, state_nominal_next, obstacle, goal, done = env.step(u)
             state_error = (state_next - state_nominal_next) / env.dt
             state = state_next
             if recording:
@@ -334,31 +254,18 @@ def main(episodes=200, seed=42, ctrl_path='./data/debris_controller_weights.pth'
         return
 
     states_arr = np.array(rec_states)    # (T+1, 6)
-    obs_arr    = np.array(rec_obs)       # (T+1, k, 6)
     u_arr      = np.array(rec_u)         # (T, 3)
     os.makedirs('./data', exist_ok=True)
     out = './data/trajectory_plot.png'
 
-    if env_name == 'orbit':
-        _plot_orbit(states_arr, obs_arr, u_arr, dang_km, safe_km, out)
-
-    else:
-        # Debris: show the nominal slot-holding trajectory on the SAME episode.
-        # We saved the recorded states from a SABLAS run; now replay the identical
-        # initial state through the nominal controller by re-using the recorded
-        # obstacle sequence (obs_arr already contains the debris positions at each
-        # step, so we can simulate forward from states_arr[0] using CW + nominal).
-        from envs.env_debris import A_S, B_S, TIME_UNIT as TU, VEL_SCALE as VS
-        dt = env.dt
-        nom_states = [states_arr[0].copy()]
-        s_nom = states_arr[0].astype(np.float64)
-        for t in range(len(states_arr) - 1):
-            u_n = env.nominal_controller(s_nom.astype(np.float32), None).astype(np.float64)
-            s_nom = s_nom + dt * (s_nom @ A_S.T + u_n @ B_S.T)
-            nom_states.append(s_nom.astype(np.float32).copy())
-        nom_arr = np.array(nom_states)
-        _plot_debris(states_arr, nom_arr, obs_arr, u_arr, dang_km, safe_km, out)
-
+    # nominal go-to-goal trajectory from the same start (nominal model, no SABLAS)
+    nom_states = [states_arr[0].astype(np.float64)]
+    for _ in range(len(states_arr) - 1):
+        s_nom = nom_states[-1]
+        u_n = env.nominal_controller(s_nom, env.goal).astype(np.float64)
+        nom_states.append(s_nom + env.dt * env.nominal_dynamics_np(s_nom, u_n))
+    _plot_orbit(states_arr, np.array(nom_states), env.goal, env.obstacle,
+                u_arr, dang_km, safe_km, out)
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
@@ -366,9 +273,7 @@ if __name__ == '__main__':
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--ctrl', default='./data/debris_controller_weights.pth')
     ap.add_argument('--cbf',  default='./data/debris_cbf_weights.pth')
-    ap.add_argument('--env', default='debris', choices=['debris', 'orbit'],
-                    help='which environment to evaluate (must match training)')
     ap.add_argument('--plot', action='store_true',
                     help='save trajectory plot of the last episode to ./data/trajectory_plot.png')
     a = ap.parse_args()
-    main(a.episodes, a.seed, a.ctrl, a.cbf, a.env, a.plot)
+    main(a.episodes, a.seed, a.ctrl, a.cbf, a.plot)
