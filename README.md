@@ -1,197 +1,160 @@
 # SABLAS for orbital debris avoidance
 
-A PyTorch implementation of SABLAS for a satellite that has to hold its orbital slot while dodging non-cooperative debris.
-The learner knows only a simplified model of the orbit (Clohessy-Wiltshire); the simulator it is trained and tested on is a black box with different dynamics.
-
-This README describes how the code is organised and which part of the paper each piece implements.
+A spacecraft has to fly to a goal point near its reference orbit without entering the keep-out zone of any piece of debris.
+The controller and the barrier function are trained with SABLAS, using the authors' reference code with an orbital environment added.
 
 **Paper:** Z. Qin, D. Sun, C. Fan, _SABLAS: Learning Safe Control for Black-box Dynamical Systems_, IEEE RA-L 2022, [arXiv:2201.01918v2](https://arxiv.org/abs/2201.01918).
 Section, equation and algorithm numbers below refer to that version.
 
+**Reference code:** [MIT-REALM/sablas](https://github.com/MIT-REALM/sablas), copied into [sablas_debris/](sablas_debris/) at upstream commit `2ba1c5c`.
+The upstream drone, ship and dicar examples are still there and unchanged; [sablas_debris/README.md](sablas_debris/README.md) is the upstream README for them.
+
+## Quick start
+
+Install the dependencies (`pip install -r requirements.txt`), then run everything from `sablas_debris/`:
+
+```bash
+cd sablas_debris
+python -m envs.env_orbit                         # sanity check: nominal controller only, no learning
+python scripts/train_debris.py --horizon 1       # SABLAS as in the paper (one-step trainer)
+python scripts/train_debris.py                   # multi-step variant (default --horizon 5), see below
+python scripts/eval_debris.py --episodes 200 --plot
+```
+
+Training writes `data/debris_cbf_weights.pth` and `data/debris_controller_weights.pth` after every update (every 5000 environment steps).
+A GPU is used automatically when PyTorch can see one; `--device cpu|cuda` forces a choice.
+`data/` is git-ignored, so trained weights are not in the repository.
+
 ## Layout
 
-| File                               | Role                                                                                                    | Paper                                |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| [cw_env.py](cw_env.py)             | The black-box simulator, the nominal model, the nominal controller, and episode generation (NumPy only) | Sec. III-A, IV-A, V-A                |
-| [sablas_torch.py](sablas_torch.py) | The barrier network, the controller network, the dataset, the loss and the training loop                | Sec. III-B, III-C, IV-B, Alg. 1, V-D |
-| [eval_torch.py](eval_torch.py)     | Tests a trained agent against the nominal controller and checks the barrier conditions on held-out data | Sec. V-B, V-F, Eq. (2)               |
-| [run_sablas.py](run_sablas.py)     | Runs everything in order: environment check, unit checks, smoke test, training, verification            | Thm. 1 (unit check)                  |
+| File | Role | Paper |
+| --- | --- | --- |
+| [envs/env_orbit.py](sablas_debris/envs/env_orbit.py) | The environment: CW dynamics, static debris field, nominal model and nominal controller | Sec. III-A, IV-A, V-A |
+| [envs/cw_env.py](sablas_debris/envs/cw_env.py) | Orbital constants (mean motion, keep-out radius, thrust limit) and the CW matrix | — |
+| [modules/network.py](sablas_debris/modules/network.py) | Barrier network `CBF` and controller `NNController` (upstream, unchanged) | Sec. III-B, III-C, V-D |
+| [modules/dataset.py](sablas_debris/modules/dataset.py) | Replay buffers split into safe / dangerous / middle | Sec. III-C, Alg. 1 |
+| [modules/trainer.py](sablas_debris/modules/trainer.py) | One-step SABLAS loss and optimisation (upstream, unchanged) | Sec. IV-B, Eq. (3)–(8), Alg. 1 |
+| [modules/trainer_multistep.py](sablas_debris/modules/trainer_multistep.py) | Multi-step variant with an analytic barrier (not in the paper) | extension of Eq. (7) |
+| [scripts/train_debris.py](sablas_debris/scripts/train_debris.py) | Training loop | Alg. 1 |
+| [scripts/eval_debris.py](sablas_debris/scripts/eval_debris.py) | Collision rate, minimum separation, trajectory plot | Sec. V-B |
+| [scripts/test_debris.py](sablas_debris/scripts/test_debris.py) | Learned controller vs nominal controller on the same held-out episodes | Sec. V-B |
+| [scripts/diagnose_debris.py](sablas_debris/scripts/diagnose_debris.py) | Checks a trained barrier for collapse (h vs distance, dead units) | — |
+| [scripts/test_multistep.py](sablas_debris/scripts/test_multistep.py) | Unit checks of the multi-step construction | Thm. 1 |
 
-The port follows the authors' reference code, [MIT-REALM/sablas](https://github.com/MIT-REALM/sablas), which is not included here.
+The full list of changes against upstream is in [sablas_debris/CHANGES_DEBRIS.md](sablas_debris/CHANGES_DEBRIS.md).
 
-The dependencies go one way: `cw_env` imports nothing from the project, `sablas_torch` imports `cw_env`, `eval_torch` imports both, and `run_sablas` calls the other two as subprocesses.
+## The environment: `envs/env_orbit.py`
 
-## How the pieces fit together
+The orbital version of the upstream drone environment (`env_drone.Drone`), changed element by element; the mapping is in the module docstring.
+
+**Task.** A 20 km cube centred on the reference orbit holds 16 static debris pieces.
+Each episode samples a start and a goal at least 3 km from every piece; the episode ends when the spacecraft is within 1 km of the goal or after 600 steps of 10 s.
+The controller observes the 8 nearest pieces, sorted by distance.
+_Paper: the initial set `S0` and dangerous set `Sd` of Definition 2 (Sec. III-A); dangerous means closer than 2.5 km to a piece. Static obstacles, as in the paper's training setup (Sec. V-D)._
+
+**Dynamics.** Clohessy-Wiltshire relative motion in the LVLH frame (radial x, along-track y, cross-track z), with thrust as an acceleration of at most 0.05 m/s² per axis:
 
 ```
-                 cw_env.py                                  sablas_torch.py
-        ┌──────────────────────────┐              ┌──────────────────────────────┐
-        │ Episodes.step()          │  s(t), s(t+Δt)│ Dataset                      │
-        │   black box f            │ ─────────────▶│   safe / dangerous / mid     │
-        │   (two-body + J2,        │              └──────────────┬───────────────┘
-        │    imperfect thruster)   │                             │ batches
-        │                          │              ┌──────────────▼───────────────┐
-        │ pi_nom()   π_nom         │ ── u_nom ───▶│ Trainer.compute_loss()       │
-        │ cw_step()  f_nom (CW)    │ ── f_nom ───▶│   L0 + Ld + Lp3 + λ·Lg       │
-        └──────────▲───────────────┘              └──────────────┬───────────────┘
-                   │ u = π(s)                                    │ gradients
-                   │                              ┌──────────────▼───────────────┐
-                   └──────────────────────────────│ NNController π    CBF h      │
-                                                  └──────────────────────────────┘
+x'' =  3n²x + 2n y' + ux
+y'' = -2n x'        + uy
+z'' = -n²z          + uz
 ```
 
-The controller drives the black box, the transitions it produces fill the dataset, and the loss trains the controller and the barrier function together.
-The gradient reaches the controller through the nominal model, never through the black box.
+The real step integrates this with RK4 plus a random disturbance acceleration (piecewise constant, resampled with probability 0.05 per step), as the drone environment does.
+_Paper: the black-box system `ṡ = f(s, u)` of Definition 1. Here `f` is known to the simulator but not to the learner, which sees only states before and after a step._
 
-## `cw_env.py`: the environment
+**Nominal model.** The same CW equation without the disturbance, stepped with Euler: [`nominal_dynamics_torch`](sablas_debris/envs/env_orbit.py#L180).
+This analytic model is what the trainer differentiates through; nothing is learned for it.
+`state_error = (s_real(t+Δt) − s_nominal(t+Δt)) / Δt` is the disturbance plus the Euler error, and is an input to the controller.
+_Paper: `f_nom` of Sec. IV-A. The paper fits `f_nom` from data (Sec. V-D); using the analytic CW model is allowed since the paper leaves the choice of `f_nom` open._
 
-**Black-box system** — [`Episodes.step`](cw_env.py#L166), [`propagate`](cw_env.py#L70), [`_acc`](cw_env.py#L58).
-Every body (reference slot, spacecraft, debris) is integrated in an inertial frame with two-body gravity plus J2, using RK4.
-The thruster delivers 80 % of the commanded acceleration, rotated by 6° and with 3 % noise.
-None of this is visible to the learner, which only sees states before and after a step.
-_Paper: Definition 1 (Sec. III-A), a system `ṡ = f(s, u)` with `f` unknown. The thruster noise is the kind of disturbance discussed in Remark 2 (Sec. IV-B)._
+**Nominal controller.** [`nominal_controller`](sablas_debris/envs/env_orbit.py#L188) cancels the CW drift and applies a speed-limited PD law towards the goal. It ignores debris.
+On its own it reaches the goal in 50 of 50 episodes and enters a keep-out zone in about 15 of 50.
+_Paper: `π_nom` of Sec. III-C and V-A, a controller "purely for goal-reaching"._
 
-**Nominal model** — [`cw_A`](cw_env.py#L38), [`cw_step`](cw_env.py#L50).
-The Clohessy-Wiltshire linear model of relative motion, stepped with Euler.
-It differs from the black box by J2, by the linearisation, and by the thruster errors.
-_Paper: the differentiable nominal model `f_nom` of Sec. IV-A (text around Eq. 6). The paper fits `f_nom` from data (Sec. V-D); here it is the analytic CW equation instead, which the paper allows since it only says there are "many methods to obtain `f_nom`"._
+**Units.** The upstream trainer uses unit-less constants (`dt = 0.1`, `α(h) = h`), so the environment works in scaled units: positions in km, velocities in 10 m/s, time in 100 s, thrust normalised to |u| ≤ 1.
+In these units `dt = 0.1`, `dang_dist = 2.5` and `safe_dist = 5.0`.
 
-**Nominal controller** — [`pi_nom`](cw_env.py#L180).
-Cancels the CW drift and applies a PD law to stay at the slot. It ignores debris.
-_Paper: `π_nom` in Sec. III-C (Eq. 4) and Sec. V-A, a controller "purely for goal-reaching" that "does not consider safety"._
+## The learner: `modules/`
 
-**Episodes and observations** — [`Episodes.__init__`](cw_env.py#L124), [`Episodes.observe`](cw_env.py#L160), [`lvlh`](cw_env.py#L84).
-Each episode samples a random orbit, a spacecraft near the slot, and `M_DEB` debris pieces placed so that they pass within 250 m of the slot at 3–20 m/s.
-States are reported in the rotating frame of the slot: the spacecraft's own state, and each debris piece relative to the spacecraft.
-_Paper: the initial set `S0` and dangerous set `Sd` of Definition 2 (Sec. III-A); the dangerous set is being closer than `D_SAFE` = 300 m to any debris. The moving obstacles correspond to the moving-NPC mode of Sec. V-A._
+The networks, the dataset and the one-step trainer are the authors' code.
 
-**Helpers** — [`rollout`](cw_env.py#L187) runs a batch of episodes under any policy (the `RUN` function of Alg. 1), and [`min_separation`](cw_env.py#L200) gives the closest approach per episode.
+**Barrier** — [`CBF`](sablas_debris/modules/network.py#L6). A shared MLP applied to each `state − obstacle` difference, giving one `h` per observed piece; the state is safe when every `h` is non-negative.
+_Paper: the neural CBF `h(s; Ω)` of Sec. III-B/C._
 
-## `sablas_torch.py`: the learner
+**Controller** — [`NNController`](sablas_debris/modules/network.py#L48). Encodes each piece with a shared MLP, max-pools over the pieces, combines this with the nominal command and `state_error`, and outputs a bounded correction added to the nominal command.
+_Paper: `π(s; Θ)` of Sec. III-C. The residual form and the `state_error` input come from the authors' code._
 
-**Barrier function** — [`CBF`](sablas_torch.py#L88).
-A shared MLP applied to each `state − obstacle` difference, giving one value `h` per debris piece. The state is safe when every `h` is non-negative.
-_Paper: the neural CBF `h(s; Ω)` of Sec. III-B and III-C. Sec. V-D gives the architecture only by reference to Sec. 4.2 of its ref. [17]; the layer sizes come from the authors' code (`modules/network.py`)._
+**Loss** — [`Trainer.train_cbf_and_controller`](sablas_debris/modules/trainer.py#L176).
 
-Two changes from the authors' network, both in the `CBF` class:
+| Term | Enforces | Paper |
+| --- | --- | --- |
+| `loss_h_safe` | `h ≥ 0` on safe states | `L0`, Eq. (3) |
+| `loss_h_dang` | `h < 0` on dangerous states | `Ld`, Eq. (3) |
+| `loss_deriv_safe/dang/mid` | `(h_next − h)/Δt + h ≥ 0` | `Lp3`, Eq. (7) |
+| `loss_action` | stay close to the nominal command | `Lg`, Eq. (4) |
 
-- **Smooth activation** (`--cbf-act`, default `silu`; `relu` gives the authors' network). The CBF conditions assume `h` is continuously differentiable, and the controller learns from `∂h/∂s · ∂s/∂u`. With ReLU that gradient changes abruptly between regions; with SiLU it is continuous. A smooth `h` is also needed to linearise the barrier in a runtime safety filter. Background: Ames et al. 2019 [[A1]](#references), Robey et al. 2020 [[A2]](#references), Dawson et al. 2023 [[A3]](#references); a neural barrier used inside a gradient-based controller, Dawson et al. 2021 [[A4]](#references); SiLU from [[A5]](#references), [[A6]](#references).
-- **Distance prior with a learned residual** (`--cbf-prior`, off by default). `h = (‖p‖ − d₀) / 1 km + g(x)`, where `d₀` is halfway between `DANG_DIST` and `SAFE_DIST`. The distance term alone already gives `h < 0` on dangerous and `h > 0` on safe samples. The network `g` also receives range and range-rate as inputs, and its last layer starts at zero, so training starts from a plain distance barrier and `g` only learns the correction for approach speed. `g` is not bounded: a distance barrier on its own is not a valid CBF when the thrust is too weak to stop a fast approach in time, so `g` has to be able to lower `h` earlier. Background: residual learning on top of a known model, Johannink et al. 2019 [[A7]](#references) and Silver et al. 2018 [[A8]](#references); known safety structure combined with a learned component, Cheng et al. 2019 [[A9]](#references).
-
-Checkpoints store both settings. Checkpoints saved before these options existed load as `relu` without the prior.
-
-**Controller** — [`NNController`](sablas_torch.py#L111).
-Encodes each debris piece with a shared MLP, max-pools over the pieces so the order does not matter, then combines the result with the nominal command and outputs a bounded correction that is added to it.
-_Paper: the neural controller `π(s; Θ)` of Sec. III-C, with observed obstacles as inputs as in Sec. V-D. The residual form and the `state_error` input (how far the last real step landed from the nominal prediction) are from the authors' code, not from the paper's text._
-
-**Nominal model in PyTorch** — [`nominal_dynamics`](sablas_torch.py#L142).
-The same CW equation as `cw_env.cw_step`, written in PyTorch so that it can be differentiated.
-_Paper: `f_nom` in Eq. (7), Sec. IV-B._
-
-**Dataset** — [`Dataset`](sablas_torch.py#L180).
-Stores transitions `(s(t), obstacles, u_nom, s(t+Δt), next obstacles, state_error)` in three buffers, split by distance to the nearest debris: safe (≥ 3 km), dangerous (≤ 300 m) and in between. Batches take a third from each.
-_Paper: the dataset `D` of Sec. III-C, which "is not fixed during training and will be periodically updated with new samples by running the current controller", and lines 3–7 of Alg. 1. The paper rebuilds `D` every iteration; the replay buffers and the middle class are from the authors' code (`modules/dataset.py`)._
-
-**Loss** — [`Trainer.compute_loss`](sablas_torch.py#L237).
-
-| Term in the code                           | What it enforces                  | Paper                                      |
-| ------------------------------------------ | --------------------------------- | ------------------------------------------ |
-| `loss_h_safe`                              | `h ≥ 0` on safe states            | `L0`, Eq. (3); first condition of Eq. (2)  |
-| `loss_h_dang`                              | `h < 0` on dangerous states       | `Ld`, Eq. (3); second condition of Eq. (2) |
-| `loss_d_safe`, `loss_d_dang`, `loss_d_mid` | `ḣ + α(h) ≥ 0`                    | `Lp3`, Eq. (7); third condition of Eq. (2) |
-| `loss_action`                              | stay close to the nominal command | `Lg`, Eq. (4)                              |
-| the sum                                    |                                   | total loss, Eq. (8), with λ = 0.08         |
-
-The core of the method is [these four lines](sablas_torch.py#L241-L244):
+The core of the method is the next-state construction ([trainer.py:202-208](sablas_debris/modules/trainer.py#L202-L208), shortened):
 
 ```python
-state_next_nominal   = state + nominal_dynamics(state, u) * E.DT
+state_next_nominal   = state + self.nominal_dynamics(state, u) * self.dt
 state_next_with_grad = state_next_nominal + (state_next - state_next_nominal).detach()
-h_next = self.cbf(state_next_with_grad, obstacle_next)
-deriv = (h_next - h) / dt_n() + h
+h_next = self.cbf(state_next_with_grad, obstacle)
 ```
 
-`state_next_with_grad` has the value of the real next state from the black box, and the gradient of the nominal model.
-_Paper: Sec. IV-B, the construction of `s̄(t+Δt)` with `g(s) = s.detach()`, Eq. (7), Theorem 1 and Fig. 2. This replaces `Lp1` (Eq. 5, real data but no gradient to the controller) and `Lp2` (Eq. 6, gradient but the wrong value), both from Sec. IV-A._
+`state_next_with_grad` has the value of the real next state and the gradient of the nominal model with respect to `u`.
+_Paper: Sec. IV-B, Eq. (7), Theorem 1._
 
-Differences from the paper's equations, all inherited from the authors' code (`modules/trainer.py`):
+## Training: `scripts/train_debris.py`
 
-- The losses use margins (`EPS`, `EPS_DERIV`) instead of a bare `max(0, ·)`.
-- The derivative condition is enforced on all sampled states, not only on `Sp = {h ≥ 0}`.
-- `α(h) = h`, a linear class-K function.
-- `Lg` is a dead-zone L1 penalty instead of the squared norm in Eq. (4).
+Runs the current controller (one episode at a time), stores every transition, and calls the trainer every 5000 steps, for 10⁶ steps by default.
+_Paper: Alg. 1 and the 10⁶ samples of Sec. V-D._
 
-One difference is specific to this project: `h_next` is evaluated on the debris' next states, because here the obstacles move during training (the paper trains with static NPCs, Sec. V-D).
+`--horizon` selects the trainer:
 
-**Multi-step loss (optional)** — [`Trainer.unroll`](sablas_torch.py), enabled with `--horizon K`.
-With the default `K = 1` the loss is the one-step loss above. With `K > 1` the dataset stores windows of `K` consecutive real transitions and the stop-gradient construction is chained, so each state keeps the value of the real state while its gradient reaches every earlier command in the window.
-It was added because one thrust step changes the velocity by only 0.5 m/s, which gave the controller almost no gradient in a one-step look-ahead. Its effect on the collision rate has not been measured yet.
-_Paper: an extension of Eq. (7), Sec. IV-B, which is one-step only. This part is not in the paper or in the authors' code._
+- **`--horizon 1`: SABLAS as in the paper.** Uses `modules/trainer.py` unchanged; the barrier and the controller are learned together.
+- **`--horizon K > 1` (default 5): multi-step variant.** Uses [`MultiStepTrainer`](sablas_debris/modules/trainer_multistep.py#L83), which is not in the paper or the authors' code. It differs in three ways:
+  - The next-state construction is chained over `K` consecutive real transitions, so the gradient reaches every earlier command in the window. One thrust step changes the velocity but not the position, so a one-step look-ahead gives the controller very little gradient.
+  - **The barrier is not learned.** It is the fixed formula [`analytic_h`](sablas_debris/modules/trainer_multistep.py#L121), `h = (d − dang_dist)·a_max − max(closing speed, 0)²`, which is negative when the spacecraft can no longer stop before the keep-out zone. Only the controller is trained; the saved CBF weights stay at their initial values.
+  - The derivative condition is dropped inside the keep-out zone (`--dang-deriv-weight 0`), ramped in over the first 20 updates (`--deriv-warmup`), and the command is clamped to |u| ≤ 1 inside the nominal model.
 
-**Optimisation** — [`Trainer.train_cbf_and_controller`](sablas_torch.py#L265).
-One Adam step on the summed loss updates both networks; 100 such steps per update with batch size 1024.
-_Paper: the `UPDATE` function of Alg. 1 (line 8) and the settings of Sec. V-D (Adam, batch 1024, 100 iterations). The paper uses learning rate 1e-4; the code keeps 1e-4 for the CBF and uses 5e-4 for the controller, as the authors' code does._
+  `--prior-weight` and `--avoid-weight` are accepted but currently have no effect.
 
-**Training loop** — [`train`](sablas_torch.py#L293).
-Runs 32 episodes in parallel with the current controller, adds every transition to the dataset, and calls the trainer every 5000 environment steps until 10⁶ steps are collected.
-_Paper: Alg. 1 as a whole, and the 10⁶ state samples of Sec. V-D._
+**Settings that differ from the paper.** Command-line defaults in `train_debris.py`:
 
-**Glue** — [`Agent`](sablas_torch.py#L148) bundles the two networks and turns the controller into a policy for `cw_env.rollout`; [`save`](sablas_torch.py#L280) and [`load`](sablas_torch.py#L285) handle checkpoints; [`preprocess_diff`](sablas_torch.py#L73) scales inputs and can add closest-approach features (`--ca-features`). None of these has a counterpart in the paper.
+| Flag | Default | Upstream / paper |
+| --- | --- | --- |
+| `--horizon` | 5 | 1 |
+| `--eps-action` (allowed deviation from `u_nom` before it is penalised) | 1.0 | 0.2 |
+| `--eps-deriv` (margin on the derivative condition) | 0.3 | 0.03 |
+| `--explore-noise` (std of noise added to the command while collecting data) | 0.1 | 0 |
 
-## `eval_torch.py`: verification
+The paper's setup in this environment is therefore:
 
-Runs the same held-out episodes (a different seed from training) under the nominal controller and under the learned one, then reports two kinds of result.
+```bash
+python scripts/train_debris.py --horizon 1 --eps-action 0.2 --eps-deriv 0.03 --explore-noise 0
+```
 
-**Closed-loop performance** — [`metrics`](eval_torch.py#L32): collision rate, minimum separation, final distance from the slot and Δv used.
-_Paper: Sec. V-B. Comparing the collision rate against the nominal controller plays the role of the relative safety rate, and the slot deviation plays the role of the tracking error. They are analogues, not the same formulas._
+## Status
 
-**Barrier conditions** — [the `cbf` checks](eval_torch.py#L57-L74): the fraction of held-out transitions on which `h ≥ 0` (safe), `h < 0` (dangerous) and `ḣ + α(h) > 0` hold.
-_Paper: the three CBF conditions of Eq. (2), Sec. III-B. They are checked empirically with thresholds below 100 % because of the limitation stated in Sec. V-F: the conditions are not guaranteed on the whole state space and "may still be occasionally violated during testing"._
-
-The script writes a plot and a JSON file, and exits with 0 only if every criterion in [`criteria`](eval_torch.py#L80) passes.
-
-## `run_sablas.py`: the pipeline
-
-Five steps in order, each logged under `runs/<name>/`:
-
-1. [`check_env`](run_sablas.py#L41): packages and device.
-2. [`unit_checks`](run_sablas.py#L60): four groups of tests.
-   - The PyTorch and NumPy nominal models agree.
-   - `state_next_with_grad` equals the real next state while its Jacobian with respect to `u` is the nominal model's. _Paper: this is the statement of Theorem 1 (Sec. IV-B), that `s̄(t+Δt) = s(t+Δt)` and that the gradient with respect to the controller exists._
-   - The networks have the right shapes, one `h` per obstacle, and the controller ignores obstacle order.
-   - The dataset labels transitions and one trainer step runs.
-3. Smoke test: a tiny training run and a 20-episode verification.
-4. Training: calls `sablas_torch.py`.
-5. Verification: calls `eval_torch.py` and reports pass or fail.
-
-The pipeline itself has no counterpart in the paper.
+- Short runs (10k–30k steps) of `--horizon 1` learn a barrier that is non-negative almost everywhere, including inside the keep-out zone (dangerous-state accuracy near 0). `scripts/diagnose_debris.py` shows this on a trained model. No full 10⁶-step run with the current code has been evaluated yet.
+- The trainer compares `h` and `h_next` per obstacle slot. The orbit environment sorts the observed pieces by distance, so the upstream choice of evaluating `h_next` on the current obstacle list keeps each slot on the same piece.
 
 ## What is not from the paper
 
-| Component                                                                          | Source                                                                                      |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Clohessy-Wiltshire model, J2 propagation, LVLH frames, debris encounter geometry   | Standard orbital mechanics, chosen for this project                                         |
-| Layer sizes, max-pooling, residual output, `state_error` input                     | Authors' code, `modules/network.py`                                                         |
-| Replay buffers, the middle class, loss margins, λ = 0.08, controller learning rate | Authors' code, `modules/dataset.py` and `modules/trainer.py`                                |
-| Time unit of 100 s, input scaling, moving obstacles in `h_next`, parallel episodes | Adaptations for this problem, listed in the docstring of [sablas_torch.py](sablas_torch.py) |
-| SiLU activation and optional distance prior in the CBF                             | Additions for this project, see [Barrier function](#sablas_torchpy-the-learner)             |
+| Component | Source |
+| --- | --- |
+| CW dynamics, LVLH frame, debris field, scaled units | This project ([env_orbit.py](sablas_debris/envs/env_orbit.py)) |
+| Layer sizes, max-pooling, residual controller output, `state_error` input | Authors' code, `modules/network.py` |
+| Replay buffers, middle class, loss margins, action-loss weight, controller learning rate 5e-4 | Authors' code, `modules/dataset.py`, `modules/trainer.py` |
+| Multi-step loss, analytic barrier, exploration noise, changed `eps_action` / `eps_deriv` | This project ([trainer_multistep.py](sablas_debris/modules/trainer_multistep.py), [train_debris.py](sablas_debris/scripts/train_debris.py)) |
 
 ## References
 
-The method:
-
 - [S1] Z. Qin, D. Sun, C. Fan, _SABLAS: Learning Safe Control for Black-box Dynamical Systems_, IEEE RA-L 2022. [arXiv:2201.01918](https://arxiv.org/abs/2201.01918)
 - [S2] Z. Qin, K. Zhang, Y. Chen, J. Chen, C. Fan, _Learning Safe Multi-Agent Control with Decentralized Neural Barrier Certificates_, ICLR 2021. [arXiv:2101.05436](https://arxiv.org/abs/2101.05436). The per-obstacle barrier and shared encoder.
-- [S3] C. Qi, H. Su, K. Mo, L. Guibas, _PointNet_, CVPR 2017, [paper](https://openaccess.thecvf.com/content_cvpr_2017/papers/Qi_PointNet_Deep_Learning_CVPR_2017_paper.pdf); M. Zaheer et al., _Deep Sets_, NeurIPS 2017, [arXiv:1703.06114](https://arxiv.org/abs/1703.06114). A shared MLP per element with max-pooling, as used by the controller.
-
-Background for the CBF changes:
-
+- [S3] C. Qi, H. Su, K. Mo, L. Guibas, _PointNet_, CVPR 2017; M. Zaheer et al., _Deep Sets_, NeurIPS 2017, [arXiv:1703.06114](https://arxiv.org/abs/1703.06114). A shared MLP per element with max-pooling, as used by the controller.
 - [A1] A. Ames, S. Coogan, M. Egerstedt, G. Notomista, K. Sreenath, P. Tabuada, _Control Barrier Functions: Theory and Applications_, ECC 2019. [arXiv:1903.11199](https://arxiv.org/abs/1903.11199)
-- [A2] A. Robey et al., _Learning Control Barrier Functions from Expert Demonstrations_, CDC 2020. [arXiv:2004.03315](https://arxiv.org/abs/2004.03315)
-- [A3] C. Dawson, S. Gao, C. Fan, _Safe Control with Learned Certificates: A Survey of Neural Lyapunov, Barrier, and Contraction Methods_, IEEE T-RO 2023. [arXiv:2202.11762](https://arxiv.org/abs/2202.11762)
-- [A4] C. Dawson, Z. Qin, S. Gao, C. Fan, _Safe Nonlinear Control Using Robust Neural Lyapunov-Barrier Functions_, CoRL 2021. [PMLR](https://proceedings.mlr.press/v164/dawson22a.html), [code](https://github.com/dawsonc/neural_clbf/)
-- [A5] D. Hendrycks, K. Gimpel, _Gaussian Error Linear Units (GELUs)_, 2016. [arXiv:1606.08415](https://arxiv.org/abs/1606.08415). Introduces x·σ(x) (SiLU) as a variant.
-- [A6] S. Elfwing, E. Uchibe, K. Doya, _Sigmoid-Weighted Linear Units for Neural Network Function Approximation in Reinforcement Learning_, 2017. [arXiv:1702.03118](https://arxiv.org/abs/1702.03118)
-- [A7] T. Johannink et al., _Residual Reinforcement Learning for Robot Control_, ICRA 2019. [arXiv:1812.03201](https://arxiv.org/abs/1812.03201)
-- [A8] T. Silver, K. Allen, J. Tenenbaum, L. Kaelbling, _Residual Policy Learning_, 2018. [arXiv:1812.06298](https://arxiv.org/abs/1812.06298)
-- [A9] R. Cheng, G. Orosz, R. Murray, J. Burdick, _End-to-End Safe Reinforcement Learning through Barrier Functions for Safety-Critical Continuous Control Tasks_, AAAI 2019. [paper](https://ojs.aaai.org/index.php/AAAI/article/view/4213)
+- [A2] C. Dawson, S. Gao, C. Fan, _Safe Control with Learned Certificates: A Survey of Neural Lyapunov, Barrier, and Contraction Methods_, IEEE T-RO 2023. [arXiv:2202.11762](https://arxiv.org/abs/2202.11762)
+
+Background reading on numerical integration is in [READING_LIST.md](READING_LIST.md).
