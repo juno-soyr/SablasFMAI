@@ -5,14 +5,14 @@
 Loads the best weights trained for the same variant (see modules/debris_variants.py),
 runs N episodes in that variant, and prints the collision rate and mean minimum separation.
 
-With --plot the script also saves ./data/trajectory_plot.png showing the last
+With --plot the script also saves ./data/trajectory_plot_<field>_<mode>.png showing the last
 episode's trajectory against the nominal reference and obstacles.
 
 Nominal reference shown in the plot: the go-to-goal trajectory of the nominal
 controller alone, from the same start and goal (SABLAS disabled).  Four panels:
 overview zoomed to the debris the path comes near, close-up of the avoidance
 manoeuvre, min-sep / thrust vs time, displacement from nominal vs time.
-A second figure, ./data/trajectory_3d.png, shows the same episode in 3-D with the
+A second figure, ./data/trajectory_3d_<field>_<mode>.png, shows the same episode in 3-D with the
 debris keep-out spheres (the 2-D panels drop the cross-track coordinate z).
 """
 import os, sys
@@ -334,7 +334,8 @@ def main(episodes=200, seed=42, ctrl_path=None, cbf_path=None, plot=False, movin
     states_arr = np.array(rec_states)    # (T+1, 6)
     u_arr      = np.array(rec_u)         # (T, 3)
     os.makedirs('./data', exist_ok=True)
-    out = './data/trajectory_plot.png'
+    tag = '{}_{}'.format('moving' if moving else 'static', mode)
+    out = f'./data/trajectory_plot_{tag}.png'
 
     # nominal go-to-goal trajectory from the same start (nominal model, no SABLAS)
     nom_states = [states_arr[0].astype(np.float64)]
@@ -345,7 +346,7 @@ def main(episodes=200, seed=42, ctrl_path=None, cbf_path=None, plot=False, movin
     _plot_orbit(states_arr, np.array(nom_states), env.goal, env.obstacle,
                 u_arr, dang_km, safe_km, out)
     _plot_orbit_3d(states_arr, np.array(nom_states), env.goal, env.obstacle,
-                   dang_km, safe_km, './data/trajectory_3d.png')
+                   dang_km, safe_km, f'./data/trajectory_3d_{tag}.png')
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
@@ -355,7 +356,7 @@ if __name__ == '__main__':
     ap.add_argument('--cbf',  default=None, help='CBF weights (default: best weights of this variant)')
     add_variant_args(ap)
     ap.add_argument('--plot', action='store_true',
-                    help='save trajectory plot of the last episode to ./data/trajectory_plot.png')
+                    help='save trajectory plots of the last episode to ./data/trajectory_{plot,3d}_<field>_<mode>.png')
     a = ap.parse_args()
     moving, mode = variant(a)
     main(a.episodes, a.seed, a.ctrl, a.cbf, a.plot, moving, mode)
