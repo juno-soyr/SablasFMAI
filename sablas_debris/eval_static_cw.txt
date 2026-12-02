@@ -1,0 +1,14 @@
+static debris, cw dynamics
+loaded controller from ./data/debris_static_cw_controller_weights.pth
+loaded cbf from ./data/debris_static_cw_cbf_weights.pth
+
+episodes: 200  |  collision rate: 0.205  |  mean min-sep: 3621 m  (D_SAFE = 2500.0 m)
+min-sep histogram (m):
+  <1km                    4  
+  1-2km                  21  ###
+  2-2.5km(dang)          16  ##
+  2.5-5km(mid)          131  ###################
+  5-10km(safe)           28  ####
+  >10km                   0  
+plot saved → ./data/trajectory_plot.png
+plot saved → ./data/trajectory_3d.png

@@ -1,0 +1,14 @@
+static debris, model_error dynamics
+loaded controller from ./data/debris_static_model_error_controller_weights.pth
+loaded cbf from ./data/debris_static_model_error_cbf_weights.pth
+
+episodes: 200  |  collision rate: 0.250  |  mean min-sep: 3601 m  (D_SAFE = 2500.0 m)
+min-sep histogram (m):
+  <1km                    9  #
+  1-2km                  23  ###
+  2-2.5km(dang)          18  ##
+  2.5-5km(mid)          118  #################
+  5-10km(safe)           32  ####
+  >10km                   0  
+plot saved → ./data/trajectory_plot.png
+plot saved → ./data/trajectory_3d.png
